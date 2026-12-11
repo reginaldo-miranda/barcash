@@ -1,4 +1,3 @@
-import NfceService from '../services/NfceService.js';
 import prisma from '../lib/prisma.js';
 import fs from 'fs';
 import path from 'path';
@@ -6,349 +5,646 @@ import { fileURLToPath } from 'url';
 import nodemailer from 'nodemailer';
 import puppeteer from 'puppeteer';
 import QRCode from 'qrcode';
-import { getCertInfo } from '../lib/certUtils.js';
+import apiNfeClient, {
+    buildSaleFiscalPayload,
+    cleanDigits,
+    extractApiError,
+    extractQrCodeFromXml,
+    getApiNfeSettings,
+    isNetworkError,
+    mapApiNfeStatusToLocal,
+    saveXmlLocally
+} from '../services/ApiNfeClient.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-
-
 import { logDebug } from '../debug_logger.js';
 
-// ...
+function applyItemsOverlay(sale, itemsOverlay) {
+    if (!itemsOverlay || !Array.isArray(itemsOverlay) || itemsOverlay.length === 0) return;
+    sale.itens = sale.itens.map(dbItem => {
+        const overlayItem = itemsOverlay.find(oi => String(oi._id || oi.id) === String(dbItem.id));
+        const overlayProduct = overlayItem ? (overlayItem.product || overlayItem.produto) : null;
+        if (overlayItem && overlayProduct) {
+            dbItem.product = {
+                ...(dbItem.product || {}),
+                ncm: overlayProduct.ncm || (dbItem.product?.ncm || ''),
+                cfop: overlayProduct.cfop || (dbItem.product?.cfop || ''),
+                csosn: overlayProduct.csosn || (dbItem.product?.csosn || ''),
+                cest: overlayProduct.cest !== undefined ? overlayProduct.cest : (dbItem.product?.cest || ''),
+                icmsSituacao: overlayProduct.icmsSituacao !== undefined ? overlayProduct.icmsSituacao : (dbItem.product?.icmsSituacao || ''),
+                icmsAliquota: overlayProduct.icmsAliquota !== undefined ? overlayProduct.icmsAliquota : (dbItem.product?.icmsAliquota || null),
+                origem: overlayProduct.origem !== undefined ? overlayProduct.origem : (dbItem.product?.origem || 0),
+                ibsCst: overlayProduct.ibsCst !== undefined ? overlayProduct.ibsCst : (dbItem.product?.ibsCst || ''),
+                ibsClassTrib: overlayProduct.ibsClassTrib !== undefined ? overlayProduct.ibsClassTrib : (dbItem.product?.ibsClassTrib || ''),
+                ibsAliquota: overlayProduct.ibsAliquota !== undefined ? overlayProduct.ibsAliquota : (dbItem.product?.ibsAliquota || null),
+                cbsCst: overlayProduct.cbsCst !== undefined ? overlayProduct.cbsCst : (dbItem.product?.cbsCst || ''),
+                cbsClassTrib: overlayProduct.cbsClassTrib !== undefined ? overlayProduct.cbsClassTrib : (dbItem.product?.cbsClassTrib || ''),
+                cbsAliquota: overlayProduct.cbsAliquota !== undefined ? overlayProduct.cbsAliquota : (dbItem.product?.cbsAliquota || null),
+                isAliquota: overlayProduct.isAliquota !== undefined ? overlayProduct.isAliquota : (dbItem.product?.isAliquota || null),
+            };
+        }
+        return dbItem;
+    });
+}
+
+async function resolveLocalDocAndChave(chaveOuSaleId) {
+    const raw = String(chaveOuSaleId || '').trim();
+    let localDoc = null;
+
+    if (/^\d+$/.test(raw) && raw.length < 20) {
+        const num = parseInt(raw, 10);
+        localDoc = await prisma.nfce.findFirst({
+            where: { OR: [{ saleId: num }, { id: num }] },
+            include: { eventos: { orderBy: { createdAt: 'desc' } } }
+        });
+    } else {
+        localDoc = await prisma.nfce.findFirst({
+            where: { OR: [{ chave: raw }, { apiNfeId: raw }] },
+            include: { eventos: { orderBy: { createdAt: 'desc' } } }
+        });
+    }
+
+    const refApiNfe = localDoc?.apiNfeId || localDoc?.chave || raw;
+    return { localDoc, refApiNfe };
+}
+
+async function emitirDocumentoViaApiNfe({
+    sale,
+    company,
+    modelo = '65',
+    req,
+    forcarContingencia = false,
+    justificativa = null,
+    destinatarioOverride = null,
+    extra = {}
+}) {
+    const mod = String(modelo) === '55' ? '55' : '65';
+    const idempotencyKey = sale.nfce?.idempotencyKey || `barcash-sale-${sale.id}-mod${mod}`;
+
+    const payload = buildSaleFiscalPayload({
+        sale,
+        company,
+        modelo: mod,
+        idempotencyKey,
+        serie: extra.serie || company.serieNfce || 1,
+        forcarContingencia,
+        autoContingency: extra.autoContingency,
+        justificativa,
+        destinatarioOverride,
+        extra
+    });
+
+    const callEmit = () => (mod === '55'
+        ? apiNfeClient.emitirNfe(payload)
+        : apiNfeClient.emitirNfce(payload));
+
+    let apiResp;
+    try {
+        apiResp = await callEmit();
+    } catch (err) {
+        // Caso a empresa ainda não tenha sido cadastrada na api-nfe, sincroniza automaticamente e tenta 1x
+        const msg = extractApiError(err);
+        if (err?.response?.status === 400 && msg.toLowerCase().includes('empresa não encontrada')) {
+            await apiNfeClient.syncCompanyToApiNfe(company, { syncSequence: false });
+            apiResp = await callEmit();
+        } else if (isNetworkError(err)) {
+            // Estabelecimento sem internet / VPS inacessível: enfileira localmente para envio automático
+            const offlineChave = sale.nfce?.chave && !sale.nfce.chave.startsWith('OFFLINE-')
+                ? sale.nfce.chave
+                : `OFFLINE-${mod}-${sale.id}-${Date.now()}`;
+            const offlineData = {
+                chave: offlineChave,
+                modelo: mod,
+                apiNfeId: sale.nfce?.apiNfeId || null,
+                idempotencyKey,
+                payloadPendente: payload,
+                numero: sale.nfce?.numero || 0,
+                serie: Number(payload.serie || company.serieNfce || 1),
+                status: 'FILA_OFFLINE',
+                ambiente: company.ambienteFiscal,
+                xml: sale.nfce?.xml || '',
+                protocolo: '',
+                motivo: 'Sem conexão com a api-nfe. Aguardando retorno da internet para transmissão automática.',
+                erroUltimo: msg,
+                tpEmis: forcarContingencia ? 9 : 1,
+                dhCont: forcarContingencia ? new Date() : null,
+                xJust: justificativa || null
+            };
+
+            const savedOffline = sale.nfce
+                ? await prisma.nfce.update({ where: { id: sale.nfce.id }, data: offlineData })
+                : await prisma.nfce.create({ data: { ...offlineData, saleId: sale.id } });
+
+            return {
+                httpStatus: 200,
+                body: {
+                    success: true,
+                    ok: true,
+                    queued: true,
+                    status: 'FILA_OFFLINE',
+                    modelo: mod,
+                    message: 'Sem conexão com a internet/api-nfe. A venda foi registrada e a emissão fiscal entrou na fila automática.',
+                    nfce: savedOffline
+                }
+            };
+        } else {
+            throw err;
+        }
+    }
+
+    const doc = apiResp?.documento;
+    if (!doc) {
+        throw new Error('Resposta inesperada da api-nfe (documento ausente).');
+    }
+
+    // Baixa o XML protocolado (ou de contingência) da api-nfe para salvar no banco local e na pasta mensal
+    let xmlContent = '';
+    let finalXmlPath = null;
+    if (['AUTORIZADO', 'CONTINGENCIA'].includes(doc.status)) {
+        try {
+            xmlContent = await apiNfeClient.baixarXml(doc.chaveAcesso || doc.id);
+            if (xmlContent) {
+                finalXmlPath = saveXmlLocally(company, doc.chaveAcesso, xmlContent);
+            }
+        } catch (xmlErr) {
+            console.warn('[Fiscal] Aviso ao baixar XML da api-nfe:', extractApiError(xmlErr));
+        }
+    }
+
+    const qrCodeUrl = mod === '65' ? (doc.qrCodeUrl || extractQrCodeFromXml(xmlContent)) : null;
+    let qrCodeBase64 = null;
+    if (qrCodeUrl) {
+        try {
+            qrCodeBase64 = await QRCode.toDataURL(qrCodeUrl);
+        } catch (qrErr) {
+            console.warn('[Fiscal] Erro ao gerar QR Code base64:', qrErr.message);
+        }
+    }
+
+    const localStatus = mapApiNfeStatusToLocal(doc.status);
+    const isCont = localStatus === 'CONTINGENCIA';
+    const dhCont = doc.dhContingencia ? new Date(doc.dhContingencia) : (isCont ? new Date() : null);
+    const prazoLimite = isCont ? new Date((dhCont || new Date()).getTime() + 24 * 60 * 60 * 1000) : null;
+
+    const nfceData = {
+        chave: doc.chaveAcesso,
+        modelo: mod,
+        apiNfeId: doc.id,
+        idempotencyKey,
+        payloadPendente: null,
+        protocolo: doc.protocolo || '',
+        xml: xmlContent || '',
+        qrCode: qrCodeUrl,
+        urlConsulta: qrCodeUrl,
+        status: localStatus,
+        ambiente: doc.ambiente === 'producao' ? 'producao' : 'homologacao',
+        motivo: doc.motivo || (localStatus === 'AUTORIZADA' ? 'Autorizado o uso da NF-e' : null),
+        numero: Number(doc.numero || 0),
+        serie: Number(doc.serie || 1),
+        tpEmis: Number(doc.tipoEmissao || 1),
+        dhCont,
+        xJust: doc.justificativa || justificativa || null,
+        prazoLimite,
+        erroUltimo: localStatus === 'REJEITADA' ? (doc.motivo || 'Rejeitada pela SEFAZ') : null
+    };
+
+    const savedNfce = sale.nfce
+        ? await prisma.nfce.update({ where: { id: sale.nfce.id }, data: nfceData })
+        : await prisma.nfce.create({ data: { ...nfceData, saleId: sale.id } });
+
+    // Atualiza referência visual do próximo número na Company local (sem sobrescrever a api-nfe)
+    if (mod === '65' && doc.numero && doc.numero >= (company.numeroInicialNfce || 0)) {
+        await prisma.company.update({
+            where: { id: company.id },
+            data: { numeroInicialNfce: Number(doc.numero) + 1 }
+        }).catch(() => {});
+    }
+
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
+    const pdfUrl = `${baseUrl}/api/nfce/${sale.id}/pdf`;
+    const danfeA4Url = `${baseUrl}/api/nfce/${sale.id}/danfe-a4`;
+    const xmlUrl = `${baseUrl}/api/nfce/${sale.id}/xml`;
+
+    if (localStatus === 'AUTORIZADA' || localStatus === 'CONTINGENCIA') {
+        return {
+            httpStatus: 200,
+            body: {
+                success: true,
+                ok: true,
+                idempotent: Boolean(apiResp.idempotent),
+                status: savedNfce.status,
+                modelo: mod,
+                message: isCont
+                    ? 'NFC-e emitida em CONTINGÊNCIA pela api-nfe. Será retransmitida automaticamente à SEFAZ.'
+                    : (mod === '55' ? 'NF-e (modelo 55) emitida com sucesso' : 'NFC-e emitida com sucesso'),
+                prazoLimite: prazoLimite ? prazoLimite.toISOString() : null,
+                nfce: savedNfce,
+                documento: doc,
+                qrCode: qrCodeUrl ? { url: qrCodeUrl, base64: qrCodeBase64 } : null,
+                pdfUrl,
+                danfeA4Url,
+                xmlUrl,
+                urlConsulta: savedNfce.urlConsulta,
+                xmlDebugPath: finalXmlPath
+            }
+        };
+    }
+
+    return {
+        httpStatus: 400,
+        body: {
+            success: false,
+            ok: false,
+            status: localStatus,
+            modelo: mod,
+            error: `Rejeição: ${doc.motivo || 'Documento rejeitado pela SEFAZ.'}`,
+            message: doc.motivo || 'Documento rejeitado pela SEFAZ.',
+            nfce: savedNfce,
+            documento: doc
+        }
+    };
+}
 
 export const emitirNfce = async (req, res) => {
-    logDebug(`[Controller] emitirNfce. Body: ${JSON.stringify(req.body)}`);
+    logDebug(`[Controller] emitirNfce (via api-nfe). Body: ${JSON.stringify(req.body)}`);
     try {
-        const { saleId, itemsOverlay } = req.body;
+        const { saleId, itemsOverlay, forcarContingencia, justificativa } = req.body || {};
         if (!saleId) {
             return res.status(400).json({ error: 'Sale ID is required' });
         }
 
         const sale = await prisma.sale.findUnique({
-             where: { id: parseInt(saleId) },
-             include: {
-                 itens: { include: { product: true } },
-                 nfce: true,
-                 cliente: true,
-                 caixaVendas: true
-             }
+            where: { id: parseInt(saleId, 10) },
+            include: {
+                itens: { include: { product: true } },
+                nfce: true,
+                cliente: true,
+                caixaVendas: true
+            }
         });
-
         if (!sale) return res.status(404).json({ error: 'Venda não encontrada' });
 
-        // Aplica o overlay de itens se existir (garante NCMs atualizados mesmo se o banco estiver dessincronizado)
-        if (itemsOverlay && Array.isArray(itemsOverlay) && itemsOverlay.length > 0) {
-             sale.itens = sale.itens.map(dbItem => {
-                 const overlayItem = itemsOverlay.find(oi => String(oi._id || oi.id) === String(dbItem.id));
-                 const overlayProduct = overlayItem ? (overlayItem.product || overlayItem.produto) : null;
-                 if (overlayItem && overlayProduct) {
-                      dbItem.product = {
-                          ...(dbItem.product || {}),
-                          ncm: overlayProduct.ncm || (dbItem.product?.ncm || ''),
-                          cfop: overlayProduct.cfop || (dbItem.product?.cfop || ''),
-                          csosn: overlayProduct.csosn || (dbItem.product?.csosn || ''),
-                          cest: overlayProduct.cest !== undefined ? overlayProduct.cest : (dbItem.product?.cest || ''),
-                          icmsSituacao: overlayProduct.icmsSituacao !== undefined ? overlayProduct.icmsSituacao : (dbItem.product?.icmsSituacao || ''),
-                          icmsAliquota: overlayProduct.icmsAliquota !== undefined ? overlayProduct.icmsAliquota : (dbItem.product?.icmsAliquota || null),
-                          origem: overlayProduct.origem !== undefined ? overlayProduct.origem : (dbItem.product?.origem || 0),
-                          // Reforma Tributária — IBS/CBS/IS
-                          ibsCst: overlayProduct.ibsCst !== undefined ? overlayProduct.ibsCst : (dbItem.product?.ibsCst || ''),
-                          ibsClassTrib: overlayProduct.ibsClassTrib !== undefined ? overlayProduct.ibsClassTrib : (dbItem.product?.ibsClassTrib || ''),
-                          ibsAliquota: overlayProduct.ibsAliquota !== undefined ? overlayProduct.ibsAliquota : (dbItem.product?.ibsAliquota || null),
-                          cbsCst: overlayProduct.cbsCst !== undefined ? overlayProduct.cbsCst : (dbItem.product?.cbsCst || ''),
-                          cbsClassTrib: overlayProduct.cbsClassTrib !== undefined ? overlayProduct.cbsClassTrib : (dbItem.product?.cbsClassTrib || ''),
-                          cbsAliquota: overlayProduct.cbsAliquota !== undefined ? overlayProduct.cbsAliquota : (dbItem.product?.cbsAliquota || null),
-                          isAliquota: overlayProduct.isAliquota !== undefined ? overlayProduct.isAliquota : (dbItem.product?.isAliquota || null),
-                      };
-                 }
-                 return dbItem;
-             });
-        }
+        applyItemsOverlay(sale, itemsOverlay);
 
-        logDebug(`[EmitirNfce] Sale ID: ${saleId}`);
-        logDebug(`[EmitirNfce] Cashback Usado: ${sale?.cashbackUsado}`);
-        logDebug(`[EmitirNfce] Delivery Fee: ${sale?.deliveryFee}`);
-        logDebug(`[EmitirNfce] Total Venda: ${sale?.total}`);
-        logDebug(`[EmitirNfce] Subtotal: ${sale?.subtotal}`);
-        let company = await prisma.company.findFirst();
+        const company = await prisma.company.findFirst();
         if (!company || !company.cnpj) {
-             return res.status(400).json({ error: 'Configuração fiscal incompleta (CNPJ não encontrado)' });
+            return res.status(400).json({ error: 'Configuração fiscal incompleta (CNPJ não encontrado)' });
         }
 
-        // Validação prévia do Certificado Digital A1
-        if (!company.certificadoPath) {
-            return res.status(400).json({
-                success: false,
-                status: 'REJEITADA',
-                error: 'Rejeição: Certificado digital A1 não configurado.',
-                message: 'Nenhum certificado digital A1 foi enviado nas Configurações da Empresa.'
-            });
-        }
+        // Verifica se o modo contingência manual está ativo no BarCash
+        const contAtiva = await prisma.appSetting.findUnique({ where: { key: 'contingencia_ativa' } });
+        const xJustSetting = await prisma.appSetting.findUnique({ where: { key: 'contingencia_xJust' } });
+        const forceCont = Boolean(forcarContingencia) || contAtiva?.value === 'true';
 
-        const certInfo = getCertInfo(company.certificadoPath, company.certificadoSenha);
-        if (certInfo.exists && certInfo.vencido) {
-            const dataVenc = certInfo.dataValidadeFormatada || 'data indeterminada';
-            const motivoVencido = `Rejeitada: Certificado digital vencido em ${dataVenc}`;
-            console.warn(`[NFC-e] Emissão pré-bloqueada: ${motivoVencido}`);
+        const result = await emitirDocumentoViaApiNfe({
+            sale,
+            company,
+            modelo: '65',
+            req,
+            forcarContingencia: forceCont,
+            justificativa: justificativa || (forceCont ? (xJustSetting?.value || 'Contingencia ativada no PDV') : null)
+        });
 
-            try {
-                if (sale.nfce) {
-                    await prisma.nfce.update({
-                        where: { id: sale.nfce.id },
-                        data: {
-                            status: 'REJEITADA',
-                            motivo: motivoVencido,
-                            ambiente: company.ambienteFiscal,
-                            numero: company.numeroInicialNfce,
-                            serie: company.serieNfce
-                        }
-                    });
-                } else {
-                    await prisma.nfce.create({
-                        data: {
-                            chave: `VENC-${Date.now()}-${sale.id}`,
-                            protocolo: '',
-                            xml: '',
-                            status: 'REJEITADA',
-                            motivo: motivoVencido,
-                            ambiente: company.ambienteFiscal,
-                            numero: company.numeroInicialNfce,
-                            serie: company.serieNfce,
-                            saleId: sale.id
-                        }
-                    });
-                }
-            } catch (dbErr) {
-                console.error('[NFC-e] Erro ao registrar rejeição por certificado vencido no banco:', dbErr);
-            }
-
-            return res.status(400).json({
-                success: false,
-                status: 'REJEITADA',
-                error: `${motivoVencido}. Atualize o certificado A1 nas Configurações da Empresa.`,
-                message: motivoVencido,
-                dataVencimento: certInfo.dataValidade,
-                dataVencimentoFormatada: certInfo.dataValidadeFormatada
-            });
-        }
-
-        let attempts = 0;
-        const maxAttempts = 100; // Aumentado para lidar com grandes desincronias de numeração
-        let lastError = null;
-        let lastResult = null;
-        let lastSignedXml = null; // GUARDA o XML da tentativa vencedora
-        let success = false;
-
-        // Loop de Tentativas (Auto-Retry em caso de Duplicidade)
-        while (attempts < maxAttempts && !success) {
-            attempts++;
-            console.log(`[NFC-e] Tentativa de emissão ${attempts}/${maxAttempts} - Sequência: ${company.numeroInicialNfce}`);
-
-            try {
-                // 1. Gerar XML
-                const { xmlContent, accessKey } = await NfceService.buildXML(sale, company);
-
-                // 2. Assinar
-                const signedXml = await NfceService.signXML(xmlContent, company.certificadoPath, company.certificadoSenha);
-
-                // 3. Enviar para SEFAZ
-                const sefazResult = await NfceService.sendToSefaz(signedXml, company, accessKey, sale);
-                lastResult = sefazResult;
-
-                // Análise do Resultado
-                if (sefazResult.status === 'AUTORIZADO') {
-                    lastSignedXml = signedXml; // SALVA o XML da tentativa que foi AUTORIZADA
-                    success = true; // Sai do loop com sucesso
-                } else {
-                    // Verifica se é erro de Duplicidade (204 ou 539)
-                    const isDuplicity = (sefazResult.motivo && sefazResult.motivo.includes('Duplicidade')) ||
-                                        (sefazResult.motivo && (sefazResult.motivo.includes('204') || sefazResult.motivo.includes('539')));
-
-                    if (isDuplicity) {
-                        console.warn(`[NFC-e] Duplicidade detectada na seq ${company.numeroInicialNfce} (Tentativa ${attempts}/${maxAttempts}). Buscando próximo número...`);
-                        
-                        // Incrementa no Banco
-                        await prisma.company.update({
-                            where: { id: company.id },
-                            data: { numeroInicialNfce: { increment: 1 } }
-                        });
-
-                        // Atualiza objeto local da empresa para próxima iteração
-                        company = await prisma.company.findFirst();
-                        
-                        lastError = sefazResult; // Guarda erro caso esgote tentativas
-                        // Loop continua...
-                    } else {
-                        // Outro erro (Rejeição definitiva, erro de validação, etc)
-                        console.error(`[NFC-e] Erro definitivo na tentativa ${attempts}: ${sefazResult.motivo}`);
-                        lastError = sefazResult;
-                        break; // Sai do loop
-                    }
-                }
-
-            } catch (innerError) {
-                console.error(`[NFC-e] Exceção na tentativa ${attempts}:`, innerError);
-                lastError = { status: 'ERRO_INTERNO', motivo: innerError.message || 'Erro interno desconhecido' };
-                break; 
-            }
-        } // Fim do While
-
-        // Processar Resultado Final
-        if (success && lastResult) {
-            // SUCESSO
-            const sefazResult = lastResult;
-            
-             // 4. Gerar QR Code (Recuperar ou Gerar)
-            const qrCodeResult = await NfceService.getQrCode(sefazResult.chave, company, sale); // company agora tem num atualizado
-
-            // 4.1 Salvar XML em arquivo físico
-            let xmlDir;
-            let finalXmlPath;
-
-            if (company.xmlFolder && company.xmlFolder.trim() !== '') {
-                const now = new Date();
-                const months = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
-                const subfolder = `${months[now.getMonth()]}${now.getFullYear()}`;
-                
-                xmlDir = path.join(company.xmlFolder, subfolder);
-                
-                if (!fs.existsSync(xmlDir)) {
-                    try {
-                        fs.mkdirSync(xmlDir, { recursive: true });
-                    } catch (e) {
-                        console.error(`[ERROR] Falha ao criar diretório configurado ${xmlDir}:`, e);
-                        xmlDir = path.join(__dirname, '../../xml_nfce');
-                    }
-                }
-            } else {
-                xmlDir = path.join(__dirname, '../../xml_nfce');
-            }
-
-            if (!fs.existsSync(xmlDir)) {
-                fs.mkdirSync(xmlDir, { recursive: true });
-            }
-            
-            // Recriar XML Assinado Final se necessário (na verdade já temos ele da ultima tentativa bem sucedida,
-            // mas precisariamos ter guardado o 'signedXml' daquela iteração.
-            // Para simplificar, vamos regerar ou assumir que o ultimo foi o sucesso.
-            // MELHORIA: Guardar signedXml dentro do loop quando sucesso.
-            
-            // CORREÇÃO: Usar o XML já assinado da tentativa vencedora (NÃO rebuildar — evita novo cNF aleatório
-            // que causaria Rejeição 202: "Campo Id não corresponde à concatenação dos campos correspondentes")
-            const signedXmlFinal = lastSignedXml;
-            
-            const xmlFilename = `${sefazResult.chave}.xml`;
-            finalXmlPath = path.join(xmlDir, xmlFilename);
-            
-            try {
-                fs.writeFileSync(finalXmlPath, signedXmlFinal);
-                console.log(`[SUCCESS] XML salvo em: ${finalXmlPath}`);
-            } catch (err) {
-                console.error('[ERROR] Erro ao salvar arquivo XML:', err);
-            }
-
-            // 5. Salvar na Venda (Upsert Nfce)
-            const nfceData = {
-                chave: sefazResult.chave,
-                protocolo: sefazResult.protocolo || '',
-                xml: signedXmlFinal, 
-                qrCode: qrCodeResult ? qrCodeResult.url : null,
-                status: 'AUTORIZADA',
-                ambiente: company.ambienteFiscal,
-                motivo: sefazResult.motivo,
-                numero: company.numeroInicialNfce, // Número que deu certo
-                serie: company.serieNfce,
-                urlConsulta: qrCodeResult ? qrCodeResult.url : null
-            };
-
-            let savedNfce;
-            if (sale.nfce) {
-                savedNfce = await prisma.nfce.update({
-                    where: { id: sale.nfce.id },
-                    data: nfceData
-                });
-            } else {
-                 savedNfce = await prisma.nfce.create({
-                    data: {
-                        ...nfceData,
-                        saleId: sale.id
-                    }
-                });
-            }
-
-            // Increment NEXT number (Prepara o próximo)
-            // IMPORTANTE: Como já incrementamos DURANTE as tentativas falhas para tentar o 'atual',
-            // agora precisamos incrementar MAIS UM para deixar pronto para a PRÓXIMA venda.
-            // Se a tentativa 1 (seq 100) deu certo -> incrementa para 101.
-            // Se a tentativa 1 (seq 100) falhou, inc p/ 101, tentou 101 e deu certo -> inc p/ 102.
-            await prisma.company.update({
-                where: { id: company.id },
-                data: { numeroInicialNfce: { increment: 1 } }
-            });
-
-            const fullResponse = {
-                success: true,
-                status: savedNfce.status,
-                message: 'NFC-e emitida com sucesso',
-                nfce: savedNfce,
-                qrCode: qrCodeResult ? {
-                    url: qrCodeResult.url,
-                    base64: qrCodeResult.base64
-                } : null,
-                pdfUrl: `${req.protocol}://${req.get('host')}/api/nfce/${sale.id}/pdf`,
-                urlConsulta: savedNfce.urlConsulta,
-                xmlDebugPath: finalXmlPath
-            };
-
-            return res.json(fullResponse);
-
-        } else {
-            // FALHA APÓS TODAS TENTATIVAS OU ERRO IRRECUPERÁVEL
-            const failure = lastError || { motivo: 'Erro desconhecido ao emitir' };
-            
-            // Tenta salvar o registro de rejeição se tiver chave (mesmo que duplicada)
-            // Se foi duplicidade, provavelmente já existe uma nota com esse numero (de outra venda ou orfã).
-            // A venda ATUAL continua sem nota autorizada.
-            
-            // Se o erro foi rejeição na SEFAZ, create/update registro NFC-e vinculado à venda com status REJEITADA
-            if (lastResult && lastResult.chave) {
-                 const nfceRejeitada = {
-                    chave: lastResult.chave,
-                    protocolo: lastResult.protocolo || '',
-                    xml: '', // Não temos o XML final assinado aqui fácil sem rebuild, deixa vazio por enqto
-                    status: 'REJEITADA',
-                    ambiente: company.ambienteFiscal,
-                    motivo: failure.motivo || 'Rejeitada',
-                    numero: company.numeroInicialNfce,
-                    serie: company.serieNfce
-                };
-                
-                 if (sale.nfce) {
-                    await prisma.nfce.update({ where: { id: sale.nfce.id }, data: nfceRejeitada });
-                } else {
-                    await prisma.nfce.create({ data: { ...nfceRejeitada, saleId: sale.id } });
-                }
-            }
-            
-            return res.status(400).json({
-                success: false,
-                status: failure.status || 'REJEITADA',
-                error: (failure.status === 'ERRO_COMUNICACAO' ? 'Falha de Comunicação: ' : 'Rejeição: ') + failure.motivo,
-                message: failure.motivo || 'Nota rejeitada pela SEFAZ após tentativas.',
-                nfce: failure
-             });
-        }
-
+        return res.status(result.httpStatus).json(result.body);
     } catch (error) {
-        console.error("Erro Fatal no Controller emitir NFC-e:", error);
-        return res.status(500).json({ error: 'Erro interno na emissão: ' + (error.message || error) });
+        const msg = extractApiError(error, 'Erro interno na emissão fiscal.');
+        console.error('Erro no Controller emitirNfce (api-nfe):', msg);
+        const status = error?.response?.status === 400 || error?.code === 'API_NFE_NOT_CONFIGURED' ? 400 : 500;
+        return res.status(status).json({
+            success: false,
+            ok: false,
+            status: 'REJEITADA',
+            error: msg,
+            message: msg
+        });
+    }
+};
+
+/**
+ * Emite NF-e (modelo 55) vinculada a uma venda (`saleId`) ou avulsa (`itens` + `destinatario`).
+ * POST /api/nfce/nfe/emitir  (ou POST /api/nfe/emitir)
+ */
+export const emitirNfe = async (req, res) => {
+    try {
+        const { saleId, itemsOverlay, destinatario, ...extra } = req.body || {};
+        const company = await prisma.company.findFirst();
+        if (!company || !company.cnpj) {
+            return res.status(400).json({ ok: false, error: 'Configuração fiscal incompleta (CNPJ não encontrado).' });
+        }
+
+        // Fluxo 1: NF-e vinculada a uma Venda do BarCash
+        if (saleId) {
+            const sale = await prisma.sale.findUnique({
+                where: { id: parseInt(saleId, 10) },
+                include: {
+                    itens: { include: { product: true } },
+                    nfce: true,
+                    cliente: true,
+                    caixaVendas: true
+                }
+            });
+            if (!sale) return res.status(404).json({ ok: false, error: 'Venda não encontrada.' });
+
+            applyItemsOverlay(sale, itemsOverlay);
+
+            const result = await emitirDocumentoViaApiNfe({
+                sale,
+                company,
+                modelo: '55',
+                req,
+                destinatarioOverride: destinatario || null,
+                extra
+            });
+            return res.status(result.httpStatus).json(result.body);
+        }
+
+        // Fluxo 2: NF-e avulsa (devolução, transferência, emissão manual)
+        const payloadAvulso = {
+            ...extra,
+            destinatario,
+            empresaCnpj: cleanDigits(company.cnpj),
+            idempotencyKey: extra.idempotencyKey || `barcash-nfe-avulsa-${Date.now()}`
+        };
+
+        const apiResp = await apiNfeClient.emitirNfe(payloadAvulso);
+        const doc = apiResp?.documento;
+        let xmlPath = null;
+        if (doc?.status === 'AUTORIZADO') {
+            try {
+                const xml = await apiNfeClient.baixarXml(doc.chaveAcesso || doc.id);
+                if (xml) xmlPath = saveXmlLocally(company, doc.chaveAcesso, xml);
+            } catch {}
+        }
+
+        const baseUrl = `${req.protocol}://${req.get('host')}`;
+        const ok = doc?.status === 'AUTORIZADO';
+        return res.status(ok ? 200 : 400).json({
+            success: ok,
+            ok,
+            idempotent: Boolean(apiResp?.idempotent),
+            status: mapApiNfeStatusToLocal(doc?.status),
+            modelo: '55',
+            message: ok ? 'NF-e (modelo 55) emitida com sucesso' : (doc?.motivo || 'NF-e rejeitada pela SEFAZ'),
+            documento: doc,
+            pdfUrl: doc?.chaveAcesso ? `${baseUrl}/api/nfce/${doc.chaveAcesso}/danfe-a4` : null,
+            xmlUrl: doc?.chaveAcesso ? `${baseUrl}/api/nfce/${doc.chaveAcesso}/xml` : null,
+            xmlDebugPath: xmlPath
+        });
+    } catch (error) {
+        const msg = extractApiError(error, 'Erro ao emitir NF-e (modelo 55).');
+        const status = error?.response?.status === 400 || error?.code === 'API_NFE_NOT_CONFIGURED' ? 400 : 500;
+        return res.status(status).json({ success: false, ok: false, error: msg, message: msg });
     }
 };
 
 export const getDetails = async (req, res) => {
-  // TODO implement
-  res.json({ todo: true });
+    try {
+        const { saleId } = req.params;
+        const { sync } = req.query;
+        const { localDoc, refApiNfe } = await resolveLocalDocAndChave(saleId);
+
+        let apiDoc = null;
+        if (sync === 'true' || !localDoc) {
+            try {
+                apiDoc = await apiNfeClient.buscarDocumento(refApiNfe);
+                if (localDoc && apiDoc) {
+                    const mapped = mapApiNfeStatusToLocal(apiDoc.status);
+                    if (mapped !== localDoc.status || (apiDoc.protocolo && !localDoc.protocolo)) {
+                        await prisma.nfce.update({
+                            where: { id: localDoc.id },
+                            data: {
+                                status: mapped,
+                                protocolo: apiDoc.protocolo || localDoc.protocolo,
+                                motivo: apiDoc.motivo || localDoc.motivo
+                            }
+                        });
+                    }
+                }
+            } catch (e) {
+                if (!localDoc) {
+                    return res.status(404).json({ ok: false, error: extractApiError(e, 'Documento fiscal não encontrado.') });
+                }
+            }
+        }
+
+        return res.json({
+            ok: true,
+            nfce: localDoc,
+            documentoApiNfe: apiDoc
+        });
+    } catch (error) {
+        return res.status(500).json({ ok: false, error: error.message });
+    }
+};
+
+export const baixarDanfeA4 = async (req, res) => {
+    try {
+        const { saleId, chaveOuId } = req.params;
+        const { refApiNfe } = await resolveLocalDocAndChave(chaveOuId || saleId);
+        const pdfBuffer = await apiNfeClient.baixarPdf(refApiNfe);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="DANFE_${refApiNfe}.pdf"`);
+        return res.send(pdfBuffer);
+    } catch (error) {
+        return res.status(error?.response?.status || 500).json({
+            ok: false,
+            error: extractApiError(error, 'Erro ao baixar DANFE PDF na api-nfe.')
+        });
+    }
+};
+
+export const baixarXmlDocumento = async (req, res) => {
+    try {
+        const { saleId, chaveOuId } = req.params;
+        const { localDoc, refApiNfe } = await resolveLocalDocAndChave(chaveOuId || saleId);
+        let xml = localDoc?.xml || '';
+        if (!xml || !xml.includes('<nfeProc')) {
+            try {
+                const remoteXml = await apiNfeClient.baixarXml(refApiNfe);
+                if (remoteXml) xml = remoteXml;
+            } catch (e) {
+                if (!xml) throw e;
+            }
+        }
+        if (!xml) return res.status(404).json({ ok: false, error: 'XML não encontrado.' });
+
+        res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+        res.setHeader('Content-Disposition', `inline; filename="${localDoc?.chave || refApiNfe}.xml"`);
+        return res.send(xml);
+    } catch (error) {
+        return res.status(error?.response?.status || 500).json({
+            ok: false,
+            error: extractApiError(error, 'Erro ao baixar XML.')
+        });
+    }
+};
+
+export const cancelarDocumento = async (req, res) => {
+    try {
+        const { saleId, chaveOuId } = req.params;
+        const { justificativa } = req.body || {};
+        if (!justificativa || String(justificativa).trim().length < 15) {
+            return res.status(400).json({ ok: false, error: 'Justificativa de cancelamento deve ter no mínimo 15 caracteres.' });
+        }
+
+        const { localDoc, refApiNfe } = await resolveLocalDocAndChave(chaveOuId || saleId);
+        const result = await apiNfeClient.cancelarDocumento(refApiNfe, String(justificativa).trim());
+        const autorizado = result?.respostaSefaz?.status === 'AUTORIZADO';
+
+        if (localDoc) {
+            if (autorizado) {
+                await prisma.nfce.update({
+                    where: { id: localDoc.id },
+                    data: {
+                        status: 'CANCELADA',
+                        motivo: result?.respostaSefaz?.motivo || 'Cancelamento homologado'
+                    }
+                });
+            }
+            await prisma.nfceEvent.create({
+                data: {
+                    nfceId: localDoc.id,
+                    tipo: 'CANCELAMENTO',
+                    sequencia: result?.evento?.sequencia || 1,
+                    status: result?.respostaSefaz?.cStat || (autorizado ? '135' : 'REJEITADO'),
+                    motivo: result?.respostaSefaz?.motivo || justificativa,
+                    protocolo: result?.respostaSefaz?.protocolo || null,
+                    xmlEnvio: result?.evento?.xmlConteudo || null
+                }
+            }).catch(() => {});
+        }
+
+        return res.status(autorizado ? 200 : 400).json({
+            ok: autorizado,
+            success: autorizado,
+            message: autorizado ? 'Documento cancelado com sucesso na SEFAZ.' : (result?.respostaSefaz?.motivo || 'Cancelamento rejeitado pela SEFAZ.'),
+            ...result
+        });
+    } catch (error) {
+        const msg = extractApiError(error, 'Erro ao cancelar documento fiscal.');
+        return res.status(error?.response?.status || 400).json({ ok: false, success: false, error: msg, message: msg });
+    }
+};
+
+export const enviarCartaCorrecao = async (req, res) => {
+    try {
+        const { saleId, chaveOuId } = req.params;
+        const { correcao } = req.body || {};
+        if (!correcao || String(correcao).trim().length < 15) {
+            return res.status(400).json({ ok: false, error: 'Texto da Carta de Correção deve ter no mínimo 15 caracteres.' });
+        }
+
+        const { localDoc, refApiNfe } = await resolveLocalDocAndChave(chaveOuId || saleId);
+        const result = await apiNfeClient.cartaCorrecao(refApiNfe, String(correcao).trim());
+        const autorizado = result?.respostaSefaz?.status === 'AUTORIZADO';
+
+        if (localDoc) {
+            await prisma.nfceEvent.create({
+                data: {
+                    nfceId: localDoc.id,
+                    tipo: 'CARTA_CORRECAO',
+                    sequencia: result?.evento?.sequencia || 1,
+                    status: result?.respostaSefaz?.cStat || (autorizado ? '135' : 'REJEITADO'),
+                    motivo: result?.respostaSefaz?.motivo || correcao,
+                    protocolo: result?.respostaSefaz?.protocolo || null,
+                    xmlEnvio: result?.evento?.xmlConteudo || null
+                }
+            }).catch(() => {});
+        }
+
+        return res.status(autorizado ? 200 : 400).json({
+            ok: autorizado,
+            success: autorizado,
+            message: autorizado ? 'Carta de Correção registrada na SEFAZ.' : (result?.respostaSefaz?.motivo || 'Carta de Correção rejeitada pela SEFAZ.'),
+            ...result
+        });
+    } catch (error) {
+        const msg = extractApiError(error, 'Erro ao enviar Carta de Correção.');
+        return res.status(error?.response?.status || 400).json({ ok: false, success: false, error: msg, message: msg });
+    }
+};
+
+export const inutilizarFaixa = async (req, res) => {
+    try {
+        const { modelo = '65', serie = 1, numeroInicial, numeroFinal, justificativa } = req.body || {};
+        if (!numeroInicial || !numeroFinal || !justificativa || String(justificativa).trim().length < 15) {
+            return res.status(400).json({
+                ok: false,
+                error: 'Informe numeroInicial, numeroFinal e justificativa (mínimo 15 caracteres).'
+            });
+        }
+
+        const company = await prisma.company.findFirst();
+        if (!company?.cnpj) {
+            return res.status(400).json({ ok: false, error: 'Empresa não configurada.' });
+        }
+
+        const result = await apiNfeClient.inutilizarNumeracao({
+            empresaCnpj: company.cnpj,
+            modelo: String(modelo),
+            serie: Number(serie),
+            numeroInicial: Number(numeroInicial),
+            numeroFinal: Number(numeroFinal),
+            justificativa: String(justificativa).trim()
+        });
+
+        const autorizado = result?.status === 'AUTORIZADO';
+        return res.status(autorizado ? 200 : 400).json({
+            ok: autorizado,
+            success: autorizado,
+            message: autorizado
+                ? `Numeração ${numeroInicial}–${numeroFinal} inutilizada na SEFAZ (Protocolo: ${result.protocolo || 'N/A'}).`
+                : (result?.motivo || 'Inutilização rejeitada pela SEFAZ.'),
+            respostaSefaz: result
+        });
+    } catch (error) {
+        const msg = extractApiError(error, 'Erro ao inutilizar numeração na SEFAZ.');
+        return res.status(error?.response?.status || 400).json({ ok: false, success: false, error: msg, message: msg });
+    }
+};
+
+export const listarDocumentosFiscais = async (req, res) => {
+    try {
+        const { origem, modelo, status, limit = 50 } = req.query;
+        if (origem === 'api-nfe') {
+            const company = await prisma.company.findFirst();
+            const docs = await apiNfeClient.listarDocumentos({
+                ...(company?.cnpj ? { empresaCnpj: cleanDigits(company.cnpj) } : {}),
+                ...(modelo ? { modelo } : {}),
+                ...(status ? { status } : {}),
+                limit
+            });
+            return res.json({ ok: true, origem: 'api-nfe', documentos: docs });
+        }
+
+        const where = {};
+        if (modelo) where.modelo = String(modelo);
+        if (status) where.status = String(status);
+
+        const docs = await prisma.nfce.findMany({
+            where,
+            take: Math.min(Number(limit) || 50, 200),
+            orderBy: { createdAt: 'desc' },
+            include: {
+                sale: {
+                    select: {
+                        id: true,
+                        total: true,
+                        dataVenda: true,
+                        tipoVenda: true,
+                        cliente: { select: { nome: true, cpf: true, cnpj: true } }
+                    }
+                },
+                eventos: { orderBy: { createdAt: 'desc' } }
+            }
+        });
+
+        return res.json({ ok: true, origem: 'local', documentos: docs });
+    } catch (error) {
+        return res.status(500).json({ ok: false, error: extractApiError(error, 'Erro ao listar documentos fiscais.') });
+    }
 };
 
 export const generatePdf = async (req, res) => {
@@ -363,6 +659,16 @@ export const generatePdf = async (req, res) => {
                  cliente: true
              }
         });
+
+        if (!sale) return res.status(404).send('Venda não encontrada');
+
+        // Para NF-e (modelo 55), usa o DANFE A4 gerado pela api-nfe
+        if (sale.nfce?.modelo === '55') {
+            const pdfBuffer = await apiNfeClient.baixarPdf(sale.nfce.apiNfeId || sale.nfce.chave);
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', `inline; filename="DANFE_NFe_${sale.nfce.chave || saleId}.pdf"`);
+            return res.send(pdfBuffer);
+        }
 
 
 
@@ -652,23 +958,27 @@ export const sendPdfEmail = async (req, res) => {
         console.log("[BACKEND-PDF] Iniciando criação de PDF virtual na url:", pdfUrl);
 
         let pdfBuffer;
-        try {
-            const browser = await puppeteer.launch({
-                headless: "new",
-                args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-            });
-            const page = await browser.newPage();
-            // Desabilita o alert/print que tá solto no html gerado na outra rota (window.print)
-            await page.evaluateOnNewDocument(() => {
-                window.print = () => {};
-            });
-            await page.goto(pdfUrl, { waitUntil: 'networkidle0' });
-            pdfBuffer = await page.pdf({ format: 'A4', printBackground: true });
-            await browser.close();
-            console.log("[BACKEND-PDF] PDF gerado com sucesso.");
-        } catch (pupErr) {
-            console.error("[BACKEND-PDF] Erro ao gerar com Puppeteer:", pupErr);
-            throw new Error("Não foi possível gerar o arquivo PDF nativo.");
+        if (sale?.nfce?.modelo === '55') {
+            pdfBuffer = await apiNfeClient.baixarPdf(sale.nfce.apiNfeId || sale.nfce.chave);
+        } else {
+            try {
+                const browser = await puppeteer.launch({
+                    headless: "new",
+                    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+                });
+                const page = await browser.newPage();
+                // Desabilita o alert/print que tá solto no html gerado na outra rota (window.print)
+                await page.evaluateOnNewDocument(() => {
+                    window.print = () => {};
+                });
+                await page.goto(pdfUrl, { waitUntil: 'networkidle0' });
+                pdfBuffer = await page.pdf({ format: 'A4', printBackground: true });
+                await browser.close();
+                console.log("[BACKEND-PDF] PDF gerado com sucesso.");
+            } catch (pupErr) {
+                console.error("[BACKEND-PDF] Erro ao gerar com Puppeteer:", pupErr);
+                throw new Error("Não foi possível gerar o arquivo PDF nativo.");
+            }
         }
 
         // Localizar XML da NFC-e (no banco ou na pasta xml_nfce)
@@ -764,6 +1074,18 @@ export const ativarContingencia = async (req, res) => {
             update: { value: xJust.trim() },
             create: { key: 'contingencia_xJust', value: xJust.trim() }
         });
+
+        // Sincroniza autoContingency=true na api-nfe (sem bloquear se offline)
+        try {
+            const company = await prisma.company.findFirst();
+            const cfg = await getApiNfeSettings();
+            if (cfg.configured && company?.cnpj) {
+                await apiNfeClient.atualizarConfigEmpresa(company.cnpj, { autoContingency: true });
+            }
+        } catch (syncErr) {
+            console.warn('[Contingência] Ativada localmente, mas sync api-nfe falhou:', extractApiError(syncErr));
+        }
+
         return res.json({ ok: true, message: 'Modo de contingência ativado.', dhCont, xJust: xJust.trim() });
     } catch (e) {
         console.error('[Contingência] Erro ao ativar:', e);
@@ -782,6 +1104,18 @@ export const desativarContingencia = async (req, res) => {
             update: { value: 'false' },
             create: { key: 'contingencia_ativa', value: 'false' }
         });
+
+        // Sincroniza autoContingency na api-nfe conforme preferência padrão
+        try {
+            const company = await prisma.company.findFirst();
+            const cfg = await getApiNfeSettings();
+            if (cfg.configured && company?.cnpj) {
+                await apiNfeClient.atualizarConfigEmpresa(company.cnpj, { autoContingency: cfg.autoContingency });
+            }
+        } catch (syncErr) {
+            console.warn('[Contingência] Desativada localmente, mas sync api-nfe falhou:', extractApiError(syncErr));
+        }
+
         // Dispara job imediatamente em background (não aguarda)
         import('../services/ContingenciaJobService.js')
             .then(({ executarJobAgora }) => executarJobAgora())
@@ -802,7 +1136,7 @@ export const listarContingencias = async (req, res) => {
     try {
         const nfces = await prisma.nfce.findMany({
             where: {
-                status: { in: ['CONTINGENCIA', 'CONTINGENCIA_REJEITADA', 'CONTINGENCIA_EXPIRADA', 'INUTILIZADA'] }
+                status: { in: ['CONTINGENCIA', 'CONTINGENCIA_REJEITADA', 'CONTINGENCIA_EXPIRADA', 'INUTILIZADA', 'FILA_OFFLINE'] }
             },
             include: {
                 sale: {
@@ -818,7 +1152,6 @@ export const listarContingencias = async (req, res) => {
             orderBy: { createdAt: 'desc' }
         });
 
-        // Buscar status do modo contingência
         const setting = await prisma.appSetting.findUnique({ where: { key: 'contingencia_ativa' } });
         const dhContSetting = await prisma.appSetting.findUnique({ where: { key: 'contingencia_dhCont' } });
         const xJustSetting = await prisma.appSetting.findUnique({ where: { key: 'contingencia_xJust' } });
@@ -831,7 +1164,8 @@ export const listarContingencias = async (req, res) => {
             dhCont: dhContSetting?.value || null,
             xJust: xJustSetting?.value || null,
             total: nfces.length,
-            pendentes: nfces.filter(n => n.status === 'CONTINGENCIA').length,
+            pendentes: nfces.filter(n => n.status === 'CONTINGENCIA' || n.status === 'FILA_OFFLINE').length,
+            filaOffline: nfces.filter(n => n.status === 'FILA_OFFLINE').length,
             rejeitadas: nfces.filter(n => n.status === 'CONTINGENCIA_REJEITADA').length,
             expiradas: nfces.filter(n => n.status === 'CONTINGENCIA_EXPIRADA').length,
             nfces
@@ -842,260 +1176,207 @@ export const listarContingencias = async (req, res) => {
     }
 };
 
-/**
- * Emitir NFC-e em modo de contingência offline (sem enviar ao SEFAZ)
- * POST /api/nfce/contingencia/emitir
- * Body: { saleId, itemsOverlay? }
- */
 export const emitirNfceContingencia = async (req, res) => {
     try {
-        const { saleId, itemsOverlay } = req.body;
+        const { saleId, itemsOverlay, justificativa } = req.body || {};
         if (!saleId) return res.status(400).json({ ok: false, error: 'saleId obrigatório' });
 
         const sale = await prisma.sale.findUnique({
-            where: { id: parseInt(saleId) },
+            where: { id: parseInt(saleId, 10) },
             include: { itens: { include: { product: true } }, nfce: true, cliente: true, caixaVendas: true }
         });
         if (!sale) return res.status(404).json({ ok: false, error: 'Venda não encontrada' });
 
-        // Aplica overlay de itens se existir
-        if (itemsOverlay && Array.isArray(itemsOverlay) && itemsOverlay.length > 0) {
-            sale.itens = sale.itens.map(dbItem => {
-                const overlayItem = itemsOverlay.find(oi => String(oi._id || oi.id) === String(dbItem.id));
-                const overlayProduct = overlayItem ? (overlayItem.product || overlayItem.produto) : null;
-                if (overlayItem && overlayProduct) {
-                    dbItem.product = {
-                        ...(dbItem.product || {}),
-                        ncm: overlayProduct.ncm || (dbItem.product?.ncm || ''),
-                        cfop: overlayProduct.cfop || (dbItem.product?.cfop || ''),
-                        csosn: overlayProduct.csosn || (dbItem.product?.csosn || '')
-                    };
-                }
-                return dbItem;
-            });
-        }
+        applyItemsOverlay(sale, itemsOverlay);
 
-        let company = await prisma.company.findFirst();
+        const company = await prisma.company.findFirst();
         if (!company || !company.cnpj) {
             return res.status(400).json({ ok: false, error: 'Configuração fiscal incompleta (CNPJ não encontrado)' });
         }
 
-        // Buscar dados de contingência
-        const dhContSetting = await prisma.appSetting.findUnique({ where: { key: 'contingencia_dhCont' } });
         const xJustSetting = await prisma.appSetting.findUnique({ where: { key: 'contingencia_xJust' } });
-        const dhCont = dhContSetting?.value ? new Date(dhContSetting.value) : new Date();
-        const xJust = xJustSetting?.value || 'Falha de comunicacao com a SEFAZ';
+        const xJust = justificativa || xJustSetting?.value || 'Falha de comunicacao com a SEFAZ';
 
-        // Gerar XML de contingência (tpEmis=9)
-        const { xmlContent, accessKey } = await NfceService.buildXMLContingencia(sale, company, dhCont, xJust);
-
-        // Assinar XML localmente
-        const signedXml = await NfceService.signXML(xmlContent, company.certificadoPath, company.certificadoSenha);
-
-        // Gerar QR Code offline (com CSC)
-        const qrCodeResult = await NfceService.getQrCodeContingencia(accessKey, company);
-
-        // Calcular prazo limite (24h após início da contingência)
-        const prazoLimite = new Date(dhCont.getTime() + 24 * 60 * 60 * 1000);
-
-        // Salvar no banco com status CONTINGENCIA
-        const nfceData = {
-            chave: accessKey,
-            xml: signedXml,
-            protocolo: '',
-            motivo: 'Emitida em contingência offline',
-            status: 'CONTINGENCIA',
-            ambiente: company.ambienteFiscal,
-            numero: company.numeroInicialNfce,
-            serie: company.serieNfce,
-            qrCode: qrCodeResult?.url || null,
-            urlConsulta: null,
-            tpEmis: 9,
-            dhCont,
-            xJust,
-            prazoLimite,
-            tentativas: 0
-        };
-
-        let savedNfce;
-        if (sale.nfce) {
-            savedNfce = await prisma.nfce.update({ where: { id: sale.nfce.id }, data: nfceData });
-        } else {
-            savedNfce = await prisma.nfce.create({ data: { ...nfceData, saleId: sale.id } });
-        }
-
-        // Incrementa número da NFC-e para a próxima emissão
-        await prisma.company.update({
-            where: { id: company.id },
-            data: { numeroInicialNfce: { increment: 1 } }
+        const result = await emitirDocumentoViaApiNfe({
+            sale,
+            company,
+            modelo: '65',
+            req,
+            forcarContingencia: true,
+            justificativa: xJust
         });
 
-        return res.json({
-            ok: true,
-            status: 'CONTINGENCIA',
-            message: 'NFC-e emitida em CONTINGÊNCIA. Será transmitida ao SEFAZ quando a conexão for restabelecida.',
-            prazoLimite: prazoLimite.toISOString(),
-            nfce: savedNfce,
-            qrCode: qrCodeResult ? { url: qrCodeResult.url, base64: qrCodeResult.base64 } : null,
-            pdfUrl: `${req.protocol}://${req.get('host')}/api/nfce/${sale.id}/pdf`
-        });
+        return res.status(result.httpStatus).json(result.body);
     } catch (e) {
-        console.error('[Contingência] Erro ao emitir:', e);
-        return res.status(500).json({ ok: false, error: 'Erro na emissão em contingência: ' + (e.message || e) });
+        const msg = extractApiError(e, 'Erro na emissão em contingência.');
+        console.error('[Contingência] Erro ao emitir:', msg);
+        return res.status(e?.response?.status === 400 ? 400 : 500).json({ ok: false, error: msg, message: msg });
     }
 };
 
-/**
- * Retentar transmissão manual de uma NFC-e de contingência
- * POST /api/nfce/contingencia/:nfceId/retentar
- *
- * CORREÇÃO: Antes de enviar, verifica se a chave de acesso tem tpEmis=9 (posição 34).
- * Se não tiver (bug de versão anterior), regenera o XML + reassina com a chave correta.
- * Isso corrige o erro: "Erro na Chave de Acesso - Campo Id não corresponde à concatenação
- * dos campos correspondentes" (Rejeição 202/560 da SEFAZ).
- */
 export const retentarContingencia = async (req, res) => {
     try {
         const { nfceId } = req.params;
-        const nfce = await prisma.nfce.findUnique({ where: { id: parseInt(nfceId) } });
-        if (!nfce) return res.status(404).json({ ok: false, message: 'NFC-e não encontrada.' });
-        if (!['CONTINGENCIA', 'CONTINGENCIA_REJEITADA'].includes(nfce.status)) {
-            return res.status(400).json({ ok: false, message: `NFC-e com status "${nfce.status}" não pode ser retentada.` });
+        const nfce = await prisma.nfce.findUnique({ where: { id: parseInt(nfceId, 10) } });
+        if (!nfce) return res.status(404).json({ ok: false, message: 'Documento fiscal não encontrado.' });
+        if (!['CONTINGENCIA', 'CONTINGENCIA_REJEITADA', 'FILA_OFFLINE'].includes(nfce.status)) {
+            return res.status(400).json({ ok: false, message: `Documento com status "${nfce.status}" não pode ser retentado.` });
         }
 
         const company = await prisma.company.findFirst();
-        if (!company || !company.certificadoPath) {
-            return res.status(400).json({ ok: false, message: 'Certificado não configurado.' });
+        if (!company?.cnpj) {
+            return res.status(400).json({ ok: false, message: 'Empresa não configurada.' });
         }
 
+        // Caso 1: Estava na FILA_OFFLINE (bar sem internet) — transmite agora para a api-nfe
+        if (nfce.status === 'FILA_OFFLINE') {
+            const sale = await prisma.sale.findUnique({
+                where: { id: nfce.saleId },
+                include: { itens: { include: { product: true } }, nfce: true, cliente: true, caixaVendas: true }
+            });
+            if (!sale) return res.status(404).json({ ok: false, message: 'Venda original não encontrada.' });
+
+            const result = await emitirDocumentoViaApiNfe({
+                sale,
+                company,
+                modelo: nfce.modelo || '65',
+                req,
+                forcarContingencia: nfce.tpEmis === 9,
+                justificativa: nfce.xJust
+            });
+            return res.status(result.httpStatus).json(result.body);
+        }
+
+        // Caso 2: Documento já existe na api-nfe em CONTINGENCIA — dispara retentativa na api-nfe
         const novasTentativas = (nfce.tentativas || 0) + 1;
         await prisma.nfce.update({
             where: { id: nfce.id },
-            data: { tentativas: novasTentativas, ultimaTentativa: new Date(), status: 'CONTINGENCIA' }
+            data: { tentativas: novasTentativas, ultimaTentativa: new Date() }
         });
 
-        // ─── CORREÇÃO: Verificar e regenerar XML com chave correta (tpEmis=9) ─────
-        // A chave de acesso NFC-e tem 44 dígitos:
-        // ─── CORREÇÃO: SEMPRE regenerar XML para aplicar novos campos de Schema (indIntermed/QR Code 2.0) ─────
-        let xmlParaEnviar;
-        let chaveParaEnviar;
-        let saleOriginal;
+        const updatedDoc = await apiNfeClient.retentarContingencia(nfce.apiNfeId || nfce.chave);
+        const mappedStatus = mapApiNfeStatusToLocal(updatedDoc.status);
 
-        try {
-            // Buscar venda original com todos os dados
-            saleOriginal = await prisma.sale.findUnique({
-                where: { id: nfce.saleId },
-                include: { itens: { include: { product: true } }, cliente: true, caixaVendas: true }
-            });
-            if (!saleOriginal) throw new Error('Venda original não encontrada para regenerar XML.');
-
-            // Usar o número e série ORIGINAIS salvos na NFC-e
-            const companyParaGerar = {
-                ...company,
-                numeroInicialNfce: nfce.numero || company.numeroInicialNfce,
-                serieNfce: nfce.serie || company.serieNfce
-            };
-
-            // Usar dhCont e xJust originais salvos na NFC-e
-            let dhCont = nfce.dhCont || new Date();
-            let xJust = nfce.xJust || 'Falha de comunicacao com a SEFAZ';
-
-            // Regenerar XML de contingência garantindo o novo layout 4.00 (inclui indIntermed e QR v2.0)
-            const { xmlContent: xmlNovo, accessKey: chaveNova } = await NfceService.buildXMLContingencia(
-                saleOriginal, companyParaGerar, dhCont, xJust
-            );
-
-            // Reassinar 
-            const signedXmlNovo = await NfceService.signXML(xmlNovo, company.certificadoPath, company.certificadoSenha);
-
-            // Atualizar banco (preservando o ID da NFC-e)
-            xmlParaEnviar = signedXmlNovo;
-            chaveParaEnviar = chaveNova;
+        let xmlContent = nfce.xml;
+        if (mappedStatus === 'AUTORIZADA') {
+            try {
+                xmlContent = await apiNfeClient.baixarXml(updatedDoc.chaveAcesso || updatedDoc.id);
+                if (xmlContent) saveXmlLocally(company, updatedDoc.chaveAcesso || nfce.chave, xmlContent);
+            } catch {}
 
             await prisma.nfce.update({
                 where: { id: nfce.id },
-                data: { chave: chaveNova, xml: signedXmlNovo }
+                data: {
+                    status: 'AUTORIZADA',
+                    protocolo: updatedDoc.protocolo || '',
+                    motivo: updatedDoc.motivo || 'Autorizado',
+                    xml: xmlContent || nfce.xml,
+                    erroUltimo: null
+                }
             });
 
-            console.log(`[Contingência] ✅ XML regenerado e atualizado no banco para ID=${nfce.id}`);
-        } catch (regenError) {
-            console.error('[Contingência] Erro ao regenerar/preparar XML:', regenError);
-            return res.status(500).json({ ok: false, message: 'Erro ao preparar nota para o novo Schema: ' + regenError.message });
-        }
-
-        const result = await NfceService.sendToSefaz(xmlParaEnviar, company, chaveParaEnviar, saleOriginal);
-
-        if (result.status === 'AUTORIZADO') {
-            await prisma.nfce.update({
-                where: { id: nfce.id },
-                data: { status: 'AUTORIZADA', protocolo: result.protocolo || '', motivo: result.motivo, erroUltimo: null }
-            });
-            
-            // Smart Auto-Recovery: Se tivemos sucesso ao bater na SEFAZ, significa que a conexão restabeleceu!
-            // Desativamos a contingência global automaticamente.
             await prisma.appSetting.upsert({
                 where: { key: 'contingencia_ativa' },
                 update: { value: 'false' },
                 create: { key: 'contingencia_ativa', value: 'false' }
             });
-            
-            return res.json({ ok: true, message: 'NFC-e transmitida com sucesso! Protocolo: ' + result.protocolo });
-        } else {
-            await prisma.nfce.update({
-                where: { id: nfce.id },
-                data: { erroUltimo: result.motivo, status: 'CONTINGENCIA_REJEITADA' }
+
+            return res.json({
+                ok: true,
+                message: 'NFC-e transmitida com sucesso! Protocolo: ' + (updatedDoc.protocolo || ''),
+                documento: updatedDoc
             });
-            return res.status(400).json({ ok: false, message: 'Falha na transmissão: ' + result.motivo });
         }
+
+        const statusFalha = mappedStatus === 'CONTINGENCIA' ? 'CONTINGENCIA' : 'CONTINGENCIA_REJEITADA';
+        await prisma.nfce.update({
+            where: { id: nfce.id },
+            data: {
+                status: statusFalha,
+                erroUltimo: updatedDoc.motivo || 'Falha na transmissão'
+            }
+        });
+
+        return res.status(400).json({
+            ok: false,
+            message: 'Falha na transmissão: ' + (updatedDoc.motivo || 'SEFAZ indisponível')
+        });
     } catch (e) {
-        console.error('[Contingência] Erro ao retentar:', e);
-        return res.status(500).json({ ok: false, message: e.message });
+        const msg = extractApiError(e, 'Erro ao retentar contingência.');
+        console.error('[Contingência] Erro ao retentar:', msg);
+        return res.status(e?.response?.status === 400 ? 400 : 500).json({ ok: false, message: msg });
     }
 };
 
-/**
- * Inutilizar numeração de NFC-e de contingência não transmitida
- * POST /api/nfce/contingencia/:nfceId/inutilizar
- * Body: { xJust? }
- */
 export const inutilizarContingencia = async (req, res) => {
     try {
         const { nfceId } = req.params;
-        const { xJust } = req.body;
+        const { xJust, justificativa } = req.body || {};
 
-        const nfce = await prisma.nfce.findUnique({ where: { id: parseInt(nfceId) } });
+        const nfce = await prisma.nfce.findUnique({ where: { id: parseInt(nfceId, 10) } });
         if (!nfce) return res.status(404).json({ ok: false, message: 'NFC-e não encontrada.' });
 
         const company = await prisma.company.findFirst();
-        if (!company) return res.status(400).json({ ok: false, message: 'Empresa não configurada.' });
+        if (!company?.cnpj) return res.status(400).json({ ok: false, message: 'Empresa não configurada.' });
 
-        const justificativa = xJust || nfce.xJust || 'Numeracao de contingencia nao transmitida';
-        
-        // Marca como inutilizada no banco (envio real ao SEFAZ pode ser implementado depois)
+        const justFinal = String(justificativa || xJust || nfce.xJust || 'Numeracao de contingencia nao transmitida').trim();
+        if (justFinal.length < 15) {
+            return res.status(400).json({ ok: false, message: 'Justificativa deve ter no mínimo 15 caracteres.' });
+        }
+
+        // Envio REAL da inutilização na SEFAZ via api-nfe (quando já houve número alocado)
+        let respostaSefaz = null;
+        if (nfce.numero && nfce.numero > 0) {
+            respostaSefaz = await apiNfeClient.inutilizarNumeracao({
+                empresaCnpj: company.cnpj,
+                modelo: nfce.modelo || '65',
+                serie: nfce.serie || 1,
+                numeroInicial: nfce.numero,
+                numeroFinal: nfce.numero,
+                justificativa: justFinal
+            });
+
+            if (respostaSefaz?.status !== 'AUTORIZADO') {
+                return res.status(400).json({
+                    ok: false,
+                    message: 'Inutilização rejeitada pela SEFAZ: ' + (respostaSefaz?.motivo || 'Erro desconhecido'),
+                    respostaSefaz
+                });
+            }
+        }
+
         await prisma.nfce.update({
             where: { id: nfce.id },
             data: {
                 status: 'INUTILIZADA',
-                motivo: 'Inutilizada: ' + justificativa,
+                motivo: 'Inutilizada: ' + (respostaSefaz?.motivo || justFinal),
+                protocolo: respostaSefaz?.protocolo || nfce.protocolo,
                 erroUltimo: null
             }
         });
 
-        // Registra evento de inutilização
         await prisma.nfceEvent.create({
             data: {
                 nfceId: nfce.id,
                 tipo: 'INUTILIZACAO',
                 sequencia: 1,
-                status: 'INUTILIZADA',
-                motivo: justificativa
+                status: respostaSefaz?.cStat || '102',
+                protocolo: respostaSefaz?.protocolo || null,
+                motivo: respostaSefaz?.motivo || justFinal
             }
         });
 
-        return res.json({ ok: true, message: 'NFC-e marcada como inutilizada com sucesso.' });
+        return res.json({
+            ok: true,
+            message: respostaSefaz?.protocolo
+                ? `Numeração inutilizada na SEFAZ com sucesso! Protocolo: ${respostaSefaz.protocolo}`
+                : 'Registro offline cancelado/inutilizado com sucesso.',
+            respostaSefaz
+        });
     } catch (e) {
-        console.error('[Contingência] Erro ao inutilizar:', e);
-        return res.status(500).json({ ok: false, message: e.message });
+        const msg = extractApiError(e, 'Erro ao inutilizar numeração.');
+        console.error('[Contingência] Erro ao inutilizar:', msg);
+        return res.status(e?.response?.status === 400 ? 400 : 500).json({ ok: false, message: msg });
     }
 };
 

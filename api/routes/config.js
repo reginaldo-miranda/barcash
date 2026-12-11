@@ -10,6 +10,9 @@ import {
   stopCardapioTunnel,
   getFiscalReformaConfig,
   saveFiscalReformaConfig,
+  getApiNfeConfig,
+  saveApiNfeConfig,
+  testApiNfeConfig,
 } from '../controllers/ConfigController.js';
 
 const router = express.Router();
@@ -27,5 +30,9 @@ router.post('/tunnel/stop', stopCardapioTunnel);
 
 router.get('/fiscal-reforma', getFiscalReformaConfig);
 router.post('/fiscal-reforma', saveFiscalReformaConfig);
+
+router.get('/api-nfe', getApiNfeConfig);
+router.post('/api-nfe', saveApiNfeConfig);
+router.post('/api-nfe/test', testApiNfeConfig);
 
 export default router;

@@ -5,6 +5,11 @@ import fs from 'fs';
 import path from 'path';
 import axios from 'axios'; // Ensure axios is imported
 import { getCertInfo } from '../lib/certUtils.js';
+import apiNfeClient, {
+  getApiNfeSettings,
+  cleanDigits,
+  extractApiError
+} from '../services/ApiNfeClient.js';
 
 
 
@@ -47,7 +52,16 @@ router.get("/", async (req, res) => {
     if (!company) return res.json({});
 
     let certificadoInfo = null;
-    if (company.certificadoPath) {
+    try {
+      const apiCfg = await getApiNfeSettings();
+      if (apiCfg.configured && cleanDigits(company.cnpj).length === 14) {
+        certificadoInfo = await apiNfeClient.statusCertificado(company.cnpj);
+      }
+    } catch (apiCertErr) {
+      console.warn('[Company] Não foi possível consultar certificado na api-nfe:', extractApiError(apiCertErr));
+    }
+
+    if (!certificadoInfo && company.certificadoPath && company.certificadoPath !== 'api-nfe') {
       certificadoInfo = getCertInfo(company.certificadoPath, company.certificadoSenha);
     }
 
@@ -165,7 +179,17 @@ router.post("/", async (req, res) => {
         data: updatePayload,
         include: { deliveryRanges: true },
       });
-      return res.json({ message: "Dados atualizados com sucesso", company: updated });
+
+      // Sincroniza dados cadastrais na api-nfe sem mexer na sequência fiscal
+      let apiNfeSync = null;
+      try {
+        apiNfeSync = await apiNfeClient.syncCompanyToApiNfe(updated, { syncSequence: false });
+      } catch (syncErr) {
+        console.warn('[Company] Empresa salva localmente, mas sync api-nfe falhou:', extractApiError(syncErr));
+        apiNfeSync = { error: extractApiError(syncErr) };
+      }
+
+      return res.json({ message: "Dados atualizados com sucesso", company: updated, apiNfeSync });
 
     } else {
       // ── CREATE ──────────────────────────────────────────────────────────────
@@ -198,7 +222,16 @@ router.post("/", async (req, res) => {
         },
         include: { deliveryRanges: true },
       });
-      return res.status(201).json({ message: "Empresa cadastrada com sucesso", company: created });
+
+      let apiNfeSync = null;
+      try {
+        apiNfeSync = await apiNfeClient.syncCompanyToApiNfe(created, { syncSequence: true });
+      } catch (syncErr) {
+        console.warn('[Company] Empresa criada localmente, mas sync api-nfe falhou:', extractApiError(syncErr));
+        apiNfeSync = { error: extractApiError(syncErr) };
+      }
+
+      return res.status(201).json({ message: "Empresa cadastrada com sucesso", company: created, apiNfeSync });
     }
 
   } catch (error) {
@@ -283,9 +316,61 @@ router.post("/nfce-config", upload.single('certificado'), async (req, res) => {
         where: { id: existing.id },
         data: updateData
       });
-      
-      const certificadoInfo = updated.certificadoPath ? getCertInfo(updated.certificadoPath, updated.certificadoSenha) : null;
-      return res.json({ message: "Configuração NFC-e salva com sucesso", company: updated, certificadoInfo });
+
+      // Sincroniza empresa, CSC, ambiente, certificado e (somente se alterada) sequência na api-nfe
+      let certificadoInfo = null;
+      let apiNfeSync = null;
+      const apiCfg = await getApiNfeSettings();
+
+      if (apiCfg.configured && cleanDigits(updated.cnpj).length === 14) {
+        const serieMudou = req.body.serie !== undefined && Number(req.body.serie) !== Number(existing.serieNfce);
+        const numeroMudou = req.body.numeroInicial !== undefined && Number(req.body.numeroInicial) !== Number(existing.numeroInicialNfce);
+        const syncSeq = serieMudou || numeroMudou || req.body.sincronizarSequencia === 'true';
+
+        try {
+          apiNfeSync = await apiNfeClient.syncCompanyToApiNfe(updated, {
+            syncSequence: syncSeq,
+            modeloSequencia: req.body.modeloSequencia || '65'
+          });
+
+          if (req.file) {
+            const senhaUpload = certificadoSenha || existing.certificadoSenha || '';
+            const uploadRes = await apiNfeClient.uploadCertificado(
+              updated.cnpj,
+              req.file.path,
+              senhaUpload,
+              req.file.originalname
+            );
+            certificadoInfo = uploadRes?.certificado || null;
+
+            // Certificado agora reside criptografado na api-nfe: remove cópia local e senha em texto plano
+            try { fs.unlinkSync(req.file.path); } catch {}
+            await prisma.company.update({
+              where: { id: updated.id },
+              data: {
+                certificadoPath: 'api-nfe',
+                certificadoNome: req.file.originalname || 'certificado.pfx',
+                certificadoSenha: null
+              }
+            });
+          } else {
+            certificadoInfo = await apiNfeClient.statusCertificado(updated.cnpj).catch(() => null);
+          }
+        } catch (syncErr) {
+          if (req.file && syncErr?.response?.status === 400) {
+            try { fs.unlinkSync(req.file.path); } catch {}
+            return res.status(400).json({ error: extractApiError(syncErr, 'Certificado inválido na api-nfe.') });
+          }
+          console.warn('[Company] Config fiscal salva localmente, mas sync api-nfe falhou:', extractApiError(syncErr));
+          apiNfeSync = { error: extractApiError(syncErr) };
+        }
+      }
+
+      if (!certificadoInfo && updated.certificadoPath && updated.certificadoPath !== 'api-nfe') {
+        certificadoInfo = getCertInfo(updated.certificadoPath, updated.certificadoSenha);
+      }
+
+      return res.json({ message: "Configuração NFC-e salva com sucesso", company: updated, certificadoInfo, apiNfeSync });
     } else {
         // Se não existir empresa, Cria uma nova com dados padrão + config fiscal
         console.log("Nenhuma empresa encontrada. Criando nova para salvar config fiscal.");

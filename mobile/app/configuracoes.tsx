@@ -88,6 +88,15 @@ export default function ConfiguracoesScreen() {
   const [infinitePayEnabled, setInfinitePayEnabledState] = useState(false);
   const [infinitePayHandle, setInfinitePayHandleState] = useState('');
 
+  // Integração API-NFe (Servidor Fiscal Central)
+  const [apiNfeUrl, setApiNfeUrl] = useState('');
+  const [apiNfeKey, setApiNfeKey] = useState('');
+  const [apiNfeAutoContingency, setApiNfeAutoContingency] = useState(true);
+  const [showApiNfeKey, setShowApiNfeKey] = useState(false);
+  const [savingApiNfe, setSavingApiNfe] = useState(false);
+  const [testingApiNfe, setTestingApiNfe] = useState(false);
+  const [apiNfeStatus, setApiNfeStatus] = useState<null | { ok: boolean; message: string }>(null);
+
 
   useEffect(() => {
     (async () => {
@@ -130,6 +139,13 @@ export default function ConfiguracoesScreen() {
                  if (config.xmlFolder) setXmlFolder(config.xmlFolder);
                  if (config.chavePix) setChavePix(config.chavePix); // Load saved PIX Key
                  if (config.certificadoInfo) setCertInfo(config.certificadoInfo);
+             }
+
+             const nfeCfg = await NfceService.getApiNfeConfig();
+             if (nfeCfg) {
+                 setApiNfeUrl(nfeCfg.url || '');
+                 setApiNfeKey(nfeCfg.apiKey || '');
+                 setApiNfeAutoContingency(nfeCfg.autoContingency !== false);
              }
          } catch (e) {
              console.log("Ainda não conectou ou erro ao buscar config fiscal");
@@ -550,6 +566,46 @@ const getEnvApiUrl = (): string | undefined => {
   }, [folderModalVisible]);
 
 
+  const handleSaveApiNfe = async () => {
+    if (!apiNfeUrl.trim()) {
+      Alert.alert('API-NFe', 'Informe a URL do servidor api-nfe (ex: https://nfe.seudominio.com.br).');
+      return;
+    }
+    setSavingApiNfe(true);
+    setApiNfeStatus(null);
+    try {
+      const res = await NfceService.saveApiNfeConfig({
+        url: apiNfeUrl.trim(),
+        apiKey: apiNfeKey.trim(),
+        autoContingency: apiNfeAutoContingency
+      });
+      setApiNfeStatus({ ok: true, message: res?.message || 'Configuração salva com sucesso.' });
+      Alert.alert('API-NFe', res?.message || 'Configuração da API-NFe salva com sucesso.');
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao salvar configuração da API-NFe.';
+      setApiNfeStatus({ ok: false, message: msg });
+      Alert.alert('API-NFe', msg);
+    } finally {
+      setSavingApiNfe(false);
+    }
+  };
+
+  const handleTestApiNfe = async () => {
+    setTestingApiNfe(true);
+    setApiNfeStatus(null);
+    try {
+      const res = await NfceService.testApiNfeConnection({
+        url: apiNfeUrl.trim(),
+        apiKey: apiNfeKey.trim()
+      });
+      setApiNfeStatus({ ok: true, message: res?.message || 'Conexão OK com a api-nfe!' });
+    } catch (e: any) {
+      setApiNfeStatus({ ok: false, message: typeof e === 'string' ? e : 'Falha ao conectar na api-nfe.' });
+    } finally {
+      setTestingApiNfe(false);
+    }
+  };
+
   const handleSaveFiscal = async () => {
     if (!csc || !cscId) {
       Alert.alert('Fiscal', 'Preencha CSC e ID CSC.');
@@ -878,6 +934,101 @@ const getEnvApiUrl = (): string | undefined => {
             </>
           )}
         </TouchableOpacity>
+      </View>
+
+      {/* Seção Integração API-NFe (Servidor Fiscal Central) */}
+      <View style={styles.section}>
+        <View style={styles.sectionHeader}>
+          <Ionicons name="cloud-done" size={20} color="#0288D1" />
+          <Text style={styles.sectionTitle}>Servidor Fiscal (API-NFe)</Text>
+        </View>
+
+        <View style={styles.formGroup}>
+          <Text style={styles.label}>URL da API-NFe (VPS)</Text>
+          <TextInput
+            placeholder="Ex: https://nfe.seudominio.com.br"
+            style={styles.input}
+            value={apiNfeUrl}
+            onChangeText={setApiNfeUrl}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        </View>
+
+        <View style={styles.formGroup}>
+          <Text style={styles.label}>X-API-Key (Chave ApiClient)</Text>
+          <View style={styles.passwordRow}>
+            <TextInput
+              placeholder="Chave do ApiClient (appBarCashFb)"
+              style={[styles.input, { flex: 1 }]}
+              secureTextEntry={!showApiNfeKey}
+              value={apiNfeKey}
+              onChangeText={setApiNfeKey}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <TouchableOpacity style={styles.eyeButton} onPress={() => setShowApiNfeKey((v) => !v)} activeOpacity={0.8}>
+              <Ionicons name={showApiNfeKey ? 'eye-off' : 'eye'} size={20} color="#666" />
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+          <View style={{ flex: 1, paddingRight: 10 }}>
+            <Text style={styles.label}>Contingência Automática (NFC-e)</Text>
+            <Text style={{ fontSize: 11, color: '#666' }}>
+              Se a SEFAZ ficar fora do ar, a api-nfe emite automaticamente em contingência (tpEmis=9) e retransmite depois.
+            </Text>
+          </View>
+          <Switch
+            value={apiNfeAutoContingency}
+            onValueChange={setApiNfeAutoContingency}
+            trackColor={{ false: '#ccc', true: '#81D4FA' }}
+            thumbColor={apiNfeAutoContingency ? '#0288D1' : '#f4f3f4'}
+          />
+        </View>
+
+        {apiNfeStatus && (
+          <View style={[styles.certInfoCard, apiNfeStatus.ok ? styles.certInfoValido : styles.certInfoVencido, { marginBottom: 12 }]}>
+            <Text style={{ color: apiNfeStatus.ok ? '#2e7d32' : '#d32f2f', fontSize: 13 }}>
+              {apiNfeStatus.ok ? '✅ ' : '⚠️ '}{apiNfeStatus.message}
+            </Text>
+          </View>
+        )}
+
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <TouchableOpacity
+            style={[styles.button, styles.secondaryButton, { flex: 1 }]}
+            onPress={handleTestApiNfe}
+            disabled={testingApiNfe}
+            activeOpacity={0.8}
+          >
+            {testingApiNfe ? (
+              <ActivityIndicator color="#0288D1" />
+            ) : (
+              <>
+                <Ionicons name="pulse" size={18} color="#0288D1" />
+                <Text style={[styles.buttonText, { color: '#0288D1' }]}> Testar Conexão</Text>
+              </>
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.button, styles.primaryButton, { flex: 1, backgroundColor: '#0288D1' }]}
+            onPress={handleSaveApiNfe}
+            disabled={savingApiNfe}
+            activeOpacity={0.8}
+          >
+            {savingApiNfe ? (
+              <ActivityIndicator color="#fff" />
+            ) : (
+              <>
+                <Ionicons name="save" size={18} color="#fff" />
+                <Text style={styles.primaryButtonText}> Salvar API-NFe</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* Seção Fiscal (NFC-e) */}

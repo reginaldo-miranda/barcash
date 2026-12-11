@@ -1,6 +1,11 @@
 import prisma from '../lib/prisma.js';
 import nodemailer from 'nodemailer';
 import { getTunnelStatus, startTunnel, stopTunnel } from '../services/TunnelService.js';
+import apiNfeClient, {
+  getApiNfeSettings,
+  saveApiNfeSettings,
+  extractApiError
+} from '../services/ApiNfeClient.js';
 
 const SMTP_KEYS = ['smtp_host', 'smtp_port', 'smtp_user', 'smtp_password', 'smtp_sender'];
 
@@ -230,10 +235,102 @@ export const saveFiscalReformaConfig = async (req, res) => {
       await setConfigValue(key, val);
     }
 
+    // Sincroniza flag reformaAtiva na api-nfe (sem bloquear se offline)
+    try {
+      const company = await prisma.company.findFirst();
+      if (company?.cnpj) {
+        const cfg = await getApiNfeSettings();
+        if (cfg.configured) {
+          await apiNfeClient.atualizarConfigEmpresa(company.cnpj, {
+            reformaAtiva: Boolean(reformaTributariaAtiva)
+          });
+        }
+      }
+    } catch (syncErr) {
+      console.warn('[Config] Reforma salva localmente, mas sync com api-nfe falhou:', extractApiError(syncErr));
+    }
+
     res.json({ ok: true, message: 'Configurações da Reforma Tributária salvas com sucesso' });
   } catch (error) {
     console.error('Erro ao salvar configuração fiscal da Reforma:', error);
     res.status(500).json({ ok: false, message: 'Erro ao salvar configurações' });
+  }
+};
+
+export const getApiNfeConfig = async (req, res) => {
+  try {
+    const cfg = await getApiNfeSettings();
+    res.json({
+      ok: true,
+      data: {
+        url: cfg.url,
+        apiKey: cfg.apiKey ? '**********' : '',
+        hasApiKey: Boolean(cfg.apiKey),
+        autoContingency: cfg.autoContingency,
+        configured: cfg.configured,
+        source: cfg.source
+      }
+    });
+  } catch (error) {
+    console.error('Erro ao buscar configuração api-nfe:', error);
+    res.status(500).json({ ok: false, message: 'Erro ao buscar configuração da api-nfe' });
+  }
+};
+
+export const saveApiNfeConfig = async (req, res) => {
+  try {
+    const { url, apiKey, autoContingency } = req.body || {};
+    const saved = await saveApiNfeSettings({ url, apiKey, autoContingency });
+
+    let syncWarning = null;
+    if (saved.configured) {
+      try {
+        const company = await prisma.company.findFirst();
+        if (company?.cnpj) {
+          await apiNfeClient.syncCompanyToApiNfe(company, { syncSequence: false });
+          if (autoContingency !== undefined) {
+            await apiNfeClient.atualizarConfigEmpresa(company.cnpj, {
+              autoContingency: Boolean(autoContingency)
+            });
+          }
+        }
+      } catch (syncErr) {
+        syncWarning = extractApiError(syncErr);
+        console.warn('[Config] api-nfe salva localmente, mas sync inicial falhou:', syncWarning);
+      }
+    }
+
+    res.json({
+      ok: true,
+      message: syncWarning
+        ? `Configuração da api-nfe salva, mas não foi possível sincronizar a empresa agora: ${syncWarning}`
+        : 'Configuração da api-nfe salva e sincronizada com sucesso!',
+      configured: saved.configured,
+      syncWarning
+    });
+  } catch (error) {
+    console.error('Erro ao salvar configuração api-nfe:', error);
+    res.status(500).json({ ok: false, message: 'Erro ao salvar configuração da api-nfe' });
+  }
+};
+
+export const testApiNfeConfig = async (req, res) => {
+  try {
+    const { url, apiKey } = req.body || {};
+    const result = await apiNfeClient.testConnection({ url, apiKey });
+    res.json({
+      ok: true,
+      message: result.authOk
+        ? `Conexão OK! api-nfe ativa (${result.empresasCount} empresa(s) cadastrada(s)).`
+        : 'Servidor api-nfe acessível (/health OK), mas X-API-Key não informada.',
+      ...result
+    });
+  } catch (error) {
+    console.error('Erro ao testar conexão api-nfe:', error?.message || error);
+    res.status(400).json({
+      ok: false,
+      message: 'Falha ao conectar na api-nfe: ' + extractApiError(error)
+    });
   }
 };
 

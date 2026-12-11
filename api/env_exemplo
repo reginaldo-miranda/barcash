@@ -12,6 +12,12 @@ DATABASE_URL_LOCAL="mysql://root:saguides%40123@localhost:3306/appBarCash"
 # DATABASE_URL é usada diretamente pelo Prisma Client.
 # DATABASE_URL_LOCAL pode ser sobrescrita pelos scripts start-api.sh / start-api.ps1.
 
+# Integração Microsserviço Fiscal (api-nfe)
+# Também pode ser configurada/editada pela tela de Configurações do BarCash (AppSetting)
+API_NFE_URL="https://nfe.seudominio.com.br"
+API_NFE_KEY="chave-do-ApiClient-appBarCashFb"
+API_NFE_AUTO_CONTINGENCY="true"
+
 
 chave api google AIzaSyASIOxutlTLjG13n_p_MJw5rh1UiWm2mgE
 AIzaSyDzcoCx6kGsFVtRcma2MOsjZDNd8EgukII

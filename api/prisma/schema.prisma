@@ -378,6 +378,12 @@ model Nfce {
   ultimaTentativa DateTime?                  // Data da última tentativa
   prazoLimite     DateTime?                  // Prazo máximo de transmissão
   erroUltimo      String?   @db.Text         // Último erro retornado pela SEFAZ
+
+  // ── Campos de Integração api-nfe (NFC-e 65 / NF-e 55 / Fila Offline) ──
+  modelo          String    @default("65") @db.VarChar(2)
+  apiNfeId        String?   @db.VarChar(64)
+  idempotencyKey  String?   @db.VarChar(191)
+  payloadPendente Json?
   
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
@@ -414,6 +420,7 @@ enum NfceStatus {
   CONTINGENCIA_REJEITADA  // Rejeitada definitivamente por dados inválidos
   CONTINGENCIA_EXPIRADA   // Prazo vencido sem transmissão bem-sucedida
   INUTILIZADA             // Número inutilizado junto ao SEFAZ
+  FILA_OFFLINE            // Aguardando internet do estabelecimento para envio à api-nfe
 }
 
 model SaleItem {

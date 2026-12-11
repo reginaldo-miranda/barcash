@@ -11,6 +11,15 @@ Set execIp = WshShell.Exec("cmd /c node -e ""const os=require('os');const ifaces
 lanIp = Trim(execIp.StdOut.ReadAll())
 If lanIp = "" Then lanIp = "localhost"
 
+' 2.5 Iniciar api-nfe via Docker se existir localmente ao lado do projeto (nao falha se ausente ou Docker fechado)
+apiNfeDir = fso.GetAbsolutePathName(currentDir & "\..\api-nfe")
+If fso.FileExists(apiNfeDir & "\docker-compose.yml") Then
+  On Error Resume Next
+  WshShell.CurrentDirectory = apiNfeDir
+  WshShell.Run "cmd /c docker info >nul 2>&1 && docker compose up -d", 0, True
+  On Error GoTo 0
+End If
+
 ' 3. Iniciar a API na porta 4000 (em segundo plano, totalmente invisivel)
 WshShell.CurrentDirectory = currentDir & "\api"
 WshShell.Run "cmd /c set HOST=0.0.0.0&& set PORT=4000&& node server.js", 0, False

@@ -102,6 +102,23 @@ if not exist "mobile\node_modules" (
 echo.
 
 :: -----------------------------------------------
+:: 5.5 Iniciar api-nfe via Docker (opcional, se existir localmente)
+:: -----------------------------------------------
+if exist "%~dp0..\api-nfe\docker-compose.yml" (
+    echo  [Extra] Verificando api-nfe ^(Docker^)...
+    docker info >nul 2>&1
+    if not errorlevel 1 (
+        pushd "%~dp0..\api-nfe"
+        docker compose up -d
+        popd
+        echo         OK - api-nfe verificada no Docker ^(porta 3333^)
+    ) else (
+        echo         AVISO: Docker nao esta em execucao - pulando api-nfe local.
+    )
+    echo.
+)
+
+:: -----------------------------------------------
 :: 6. Iniciar API em nova janela
 :: -----------------------------------------------
 echo  [5/5] Iniciando servicos...
@@ -135,6 +152,7 @@ echo.
 echo   API:       http://%LAN_IP%:4000/api
 echo   Expo Web:  http://%LAN_IP%:8082
 echo   Local:     http://localhost:4000/api
+if exist "%~dp0..\api-nfe\docker-compose.yml" echo   API-NFe:   http://localhost:3333/health
 echo.
 echo   Duas janelas foram abertas:
 echo     - appBarCash - API (porta 4000)

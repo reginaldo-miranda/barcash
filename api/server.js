@@ -68,6 +68,7 @@ import setoresRoutes from "./routes/setores.js";
 import printerRoutes from "./routes/printer.js";
 import variationTypeRoutes from "./routes/variationType.js";
 import nfceRoutes from "./routes/nfce.js";
+import nfeRoutes from "./routes/nfe.js";
 import systemRoutes from "./routes/system.js";
 import idleTimeConfigRoutes from "./routes/idleTimeConfig.js";
 import roleRoutes from "./routes/roles.js";
@@ -350,6 +351,7 @@ app.use("/api/setor-impressao-queue", authenticate, setorImpressaoQueueRoutes);
 app.use("/api/setores", authenticate, setoresRoutes);
 app.use("/api/printer", authenticate, printerRoutes);
 app.use("/api/nfce", nfceRoutes);
+app.use("/api/nfe", nfeRoutes);
 app.use("/api/system", systemRoutes); // Public for setup
 app.use("/api/idle-time-config", authenticate, idleTimeConfigRoutes);
 app.use("/api/roles", authenticate, roleRoutes); 

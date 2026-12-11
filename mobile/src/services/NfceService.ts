@@ -14,6 +14,14 @@ export interface CertificadoInfo {
     message?: string;
 }
 
+export interface ApiNfeConfig {
+    url: string;
+    apiKey: string;
+    hasApiKey?: boolean;
+    autoContingency: boolean;
+    configured?: boolean;
+}
+
 export interface NfceConfig {
     cscId: string;
     csc: string;
@@ -223,7 +231,7 @@ export const NfceService = {
                 serie: company.serieNfce ? String(company.serieNfce) : '1',
                 numeroInicial: company.numeroInicialNfce ? String(company.numeroInicialNfce) : '',
                 certificadoSenha: company.certificadoSenha || '',
-                certificadoPath: company.certificadoPath || null,
+                certificadoPath: company.certificadoNome || company.certificadoPath || null,
                 xmlFolder: company.xmlFolder || '',
                 chavePix: company.chavePix || '',
                 pixName: company.nomeFantasia || company.razaoSocial || '',
@@ -233,6 +241,103 @@ export const NfceService = {
         } catch (error) {
             console.error("Erro ao buscar config NFC-e:", error);
             return null;
+        }
+    },
+
+    // ─── Integração api-nfe (VPS Central) ────────────────────────────────────
+
+    getApiNfeConfig: async (): Promise<ApiNfeConfig | null> => {
+        try {
+            const response = await api.get('/config/api-nfe');
+            return response.data?.data || null;
+        } catch (error) {
+            console.error('Erro ao buscar config api-nfe:', error);
+            return null;
+        }
+    },
+
+    saveApiNfeConfig: async (config: Partial<ApiNfeConfig>) => {
+        try {
+            const response = await api.post('/config/api-nfe', config);
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao salvar configuração da api-nfe.');
+        }
+    },
+
+    testApiNfeConnection: async (config?: { url?: string; apiKey?: string }) => {
+        try {
+            const response = await api.post('/config/api-nfe/test', config || {});
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Falha ao testar conexão com a api-nfe.');
+        }
+    },
+
+    // ─── NF-e (modelo 55) e Eventos Fiscais (Cancelamento, CC-e, Inutilização) ─
+
+    emitirNfe: async (payload: {
+        saleId?: number | string;
+        itemsOverlay?: any[];
+        destinatario?: any;
+        [key: string]: any;
+    }) => {
+        try {
+            const response = await api.post('/nfe/emitir', payload);
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao emitir NF-e (modelo 55).');
+        }
+    },
+
+    cancelarDocumento: async (chaveOuSaleId: number | string, justificativa: string) => {
+        try {
+            const response = await api.post(`/nfce/${chaveOuSaleId}/cancelar`, { justificativa });
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao cancelar documento fiscal.');
+        }
+    },
+
+    enviarCartaCorrecao: async (chaveOuSaleId: number | string, correcao: string) => {
+        try {
+            const response = await api.post(`/nfce/${chaveOuSaleId}/cce`, { correcao });
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao enviar Carta de Correção (CC-e).');
+        }
+    },
+
+    inutilizarFaixa: async (params: {
+        modelo?: '65' | '55';
+        serie?: number;
+        numeroInicial: number;
+        numeroFinal: number;
+        justificativa: string;
+    }) => {
+        try {
+            const response = await api.post('/nfce/inutilizar', params);
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao inutilizar numeração na SEFAZ.');
+        }
+    },
+
+    listarDocumentos: async (params?: { origem?: 'local' | 'api-nfe'; modelo?: '65' | '55'; status?: string; limit?: number }) => {
+        try {
+            const response = await api.get('/nfce/documentos', { params });
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao listar documentos fiscais.');
+        }
+    },
+
+    buscarDetalhes: async (saleId: number | string, sync = false) => {
+        try {
+            const response = await api.get(`/nfce/${saleId}`, { params: sync ? { sync: 'true' } : undefined });
+            return response.data;
+        } catch (error: any) {
+            throw extractErrorMessage(error, 'Erro ao consultar documento fiscal.');
         }
     }
 };

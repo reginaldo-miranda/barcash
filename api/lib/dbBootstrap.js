@@ -585,7 +585,7 @@ export async function runDbBootstrap(prisma) {
       \`chave\`          VARCHAR(191) NOT NULL,
       \`numero\`         INT NOT NULL,
       \`serie\`          INT NOT NULL,
-      \`status\`         ENUM('PENDENTE','PROCESSANDO','AUTORIZADA','REJEITADA','CANCELADA','DENEGADA','CONTINGENCIA','CONTINGENCIA_REJEITADA','CONTINGENCIA_EXPIRADA','INUTILIZADA') NOT NULL DEFAULT 'PENDENTE',
+      \`status\`         ENUM('PENDENTE','PROCESSANDO','AUTORIZADA','REJEITADA','CANCELADA','DENEGADA','CONTINGENCIA','CONTINGENCIA_REJEITADA','CONTINGENCIA_EXPIRADA','INUTILIZADA','FILA_OFFLINE') NOT NULL DEFAULT 'PENDENTE',
       \`ambiente\`       ENUM('homologacao','producao') NOT NULL DEFAULT 'homologacao',
       \`xml\`            LONGTEXT NOT NULL,
       \`protocolo\`      VARCHAR(191) DEFAULT NULL,
@@ -600,6 +600,10 @@ export async function runDbBootstrap(prisma) {
       \`ultimaTentativa\` DATETIME(3) DEFAULT NULL,
       \`prazoLimite\`    DATETIME(3) DEFAULT NULL,
       \`erroUltimo\`     TEXT DEFAULT NULL,
+      \`modelo\`         VARCHAR(2) NOT NULL DEFAULT '65',
+      \`apiNfeId\`       VARCHAR(64) DEFAULT NULL,
+      \`idempotencyKey\` VARCHAR(191) DEFAULT NULL,
+      \`payloadPendente\` JSON DEFAULT NULL,
       \`createdAt\`      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       \`updatedAt\`      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
       PRIMARY KEY (\`id\`),
@@ -693,10 +697,14 @@ export async function runDbBootstrap(prisma) {
   await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `ultimaTentativa` DATETIME(3) DEFAULT NULL;", 'nfce.ultimaTentativa');
   await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `prazoLimite` DATETIME(3) DEFAULT NULL;", 'nfce.prazoLimite');
   await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `erroUltimo` TEXT DEFAULT NULL;", 'nfce.erroUltimo');
+  await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `modelo` VARCHAR(2) NOT NULL DEFAULT '65';", 'nfce.modelo');
+  await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `apiNfeId` VARCHAR(64) DEFAULT NULL;", 'nfce.apiNfeId');
+  await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `idempotencyKey` VARCHAR(191) DEFAULT NULL;", 'nfce.idempotencyKey');
+  await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `payloadPendente` JSON DEFAULT NULL;", 'nfce.payloadPendente');
 
-  // Nfce - atualizar enum status para incluir novos valores de contingência
+  // Nfce - atualizar enum status para incluir novos valores de contingência e fila offline
   await run(
-    "ALTER TABLE `nfce` MODIFY COLUMN `status` ENUM('PENDENTE','PROCESSANDO','AUTORIZADA','REJEITADA','CANCELADA','DENEGADA','CONTINGENCIA','CONTINGENCIA_REJEITADA','CONTINGENCIA_EXPIRADA','INUTILIZADA') NOT NULL DEFAULT 'PENDENTE';",
+    "ALTER TABLE `nfce` MODIFY COLUMN `status` ENUM('PENDENTE','PROCESSANDO','AUTORIZADA','REJEITADA','CANCELADA','DENEGADA','CONTINGENCIA','CONTINGENCIA_REJEITADA','CONTINGENCIA_EXPIRADA','INUTILIZADA','FILA_OFFLINE') NOT NULL DEFAULT 'PENDENTE';",
     'nfce.status enum update'
   );
 
