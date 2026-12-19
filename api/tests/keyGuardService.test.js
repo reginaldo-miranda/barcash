@@ -38,6 +38,24 @@ test('verifyEd25519Jwt valida assinatura EdDSA e rejeita token adulterado', () =
 
   const tampered = token.slice(0, -3) + 'AAA';
   assert.throws(() => verifyEd25519Jwt(tampered, publicKey), /Assinatura digital/);
+
+  const expiredToken = signTestJwt({
+    licenseKey: 'KG-EXP-1234',
+    plan: 'pro',
+    status: 'ACTIVE',
+    products: ['barcash'],
+    hardwareId: 'hw-abc',
+    exp: Math.floor(Date.now() / 1000) - 3600,
+    offlineUntil: new Date(Date.now() - 86400_000).toISOString()
+  }, privateKey);
+
+  assert.throws(() => verifyEd25519Jwt(expiredToken, publicKey), /expirado/);
+  const decodedExpired = verifyEd25519Jwt(expiredToken, publicKey, { ignoreExpiration: true });
+  assert.equal(decodedExpired.licenseKey, 'KG-EXP-1234');
+  assert.throws(
+    () => verifyEd25519Jwt(expiredToken.slice(0, -3) + 'AAA', publicKey, { ignoreExpiration: true }),
+    /Assinatura digital/
+  );
 });
 
 test('validateOfflineLicensePayload bloqueia hardware errado, produto errado, relógio adulterado e offline expirado', () => {

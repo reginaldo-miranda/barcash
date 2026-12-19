@@ -2,6 +2,7 @@ import express from "express";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import prisma from "../lib/prisma.js";
+import keyGuardService from "../services/KeyGuardService.js";
 
 const router = express.Router();
 
@@ -47,6 +48,18 @@ router.post("/login", async (req, res) => {
 
     if (!email || !senhaInput) {
       return res.status(400).json({ error: "Email e senha são obrigatórios" });
+    }
+
+    // Bloqueia o login se o KeyGuard estiver ativo e não houver licença válida
+    const lic = await keyGuardService.verifyCurrentLicense({ triggerBackgroundHeartbeat: true });
+    if (lic.enforced && !lic.valid) {
+      return res.status(402).json({
+        ok: false,
+        code: "LICENSE_REQUIRED",
+        error: lic.error || "Licença do sistema inválida ou não ativada.",
+        message: lic.error || "Licença do sistema inválida ou não ativada.",
+        hardwareId: lic.hardwareId
+      });
     }
 
     // Usuário admin fixo para primeiro acesso

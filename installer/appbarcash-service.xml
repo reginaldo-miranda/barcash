@@ -25,7 +25,7 @@
   <env name="API_NFE_URL" value="https://nfe.seudominio.com.br"/>
   <env name="API_NFE_KEY" value="TROQUE-PELA-API-KEY-LOCAWEB"/>
   <env name="API_NFE_AUTO_CONTINGENCY" value="true"/>
-  <env name="KEYGUARD_API_URL" value=""/>
+  <env name="KEYGUARD_API_URL" value="https://keyguard.177-153-35-25.sslip.io"/>
   <env name="KEYGUARD_PRODUCT_SLUG" value="barcash"/>
   <env name="KEYGUARD_PUBLIC_KEY" value=""/>
 </service>

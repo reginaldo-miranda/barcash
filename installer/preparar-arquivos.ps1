@@ -5,7 +5,7 @@ param(
     [string]$ApiNfeUrl = "https://nfe.seudominio.com.br",
     [string]$ApiNfeKey = "TROQUE-PELA-API-KEY-LOCAWEB",
     [string]$ApiNfeAutoContingency = "true",
-    [string]$KeyGuardUrl = "",
+    [string]$KeyGuardUrl = "https://keyguard.177-153-35-25.sslip.io",
     [string]$KeyGuardProductSlug = "barcash",
     [string]$KeyGuardPublicKey = ""
 )

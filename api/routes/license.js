@@ -97,4 +97,30 @@ router.post('/deactivate', async (req, res) => {
   }
 });
 
+router.post('/request-support', async (req, res) => {
+  try {
+    const { companyName, contactEmail, contactPhone, notes } = req.body || {};
+    if (!companyName || String(companyName).trim().length < 2) {
+      return res.status(400).json({ ok: false, error: 'Informe o nome da empresa ou cliente.' });
+    }
+    const hasEmail = Boolean(contactEmail && String(contactEmail).trim().length > 0);
+    const hasPhone = Boolean(contactPhone && String(contactPhone).trim().length > 0);
+    if (!hasEmail && !hasPhone) {
+      return res.status(400).json({ ok: false, error: 'Informe um e-mail ou WhatsApp/telefone para contato.' });
+    }
+    const result = await keyGuardService.requestSupportLicense({
+      companyName,
+      contactEmail,
+      contactPhone,
+      notes
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err?.response?.status || 400).json({
+      ok: false,
+      error: extractErr(err, 'Não foi possível enviar a solicitação ao suporte.')
+    });
+  }
+});
+
 export default router;

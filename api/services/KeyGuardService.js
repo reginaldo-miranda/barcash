@@ -21,6 +21,14 @@ const SETTING_KEYS = {
   LAST_SEEN: 'keyguard_last_seen'
 };
 
+const DEFAULT_KEYGUARD_API_URL = 'https://keyguard.177-153-35-25.sslip.io';
+const DEFAULT_KEYGUARD_PRODUCT_SLUG = 'barcash';
+const DEFAULT_KEYGUARD_PUBLIC_KEY_PEM = [
+  '-----BEGIN PUBLIC KEY-----',
+  'MCowBQYDK2VwAyEARmzsuhH9SrCumFLIk0IAddx5FXXt3bDFGQ/1+lG/Q2U=',
+  '-----END PUBLIC KEY-----'
+].join('\n');
+
 function normalizeUrl(url) {
   return String(url || '')
     .trim()
@@ -76,7 +84,7 @@ export function decodeBase64PublicKeyIfNeeded(raw) {
 /**
  * Verifica um JWT assinado com Ed25519 (EdDSA) usando apenas crypto nativo do Node.
  */
-export function verifyEd25519Jwt(token, publicKeyPem) {
+export function verifyEd25519Jwt(token, publicKeyPem, { ignoreExpiration = false } = {}) {
   const parts = String(token || '').split('.');
   if (parts.length !== 3) {
     throw new Error('Token de licença malformado.');
@@ -114,7 +122,7 @@ export function verifyEd25519Jwt(token, publicKeyPem) {
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  if (payload?.exp && nowSec > Number(payload.exp)) {
+  if (!ignoreExpiration && payload?.exp && nowSec > Number(payload.exp)) {
     throw new Error('Token de licença expirado.');
   }
 
@@ -145,17 +153,18 @@ export async function getKeyGuardConfig() {
     getSetting(SETTING_KEYS.PUBLIC_KEY_PEM)
   ]);
 
-  const apiUrl = normalizeUrl(dbUrl || process.env.KEYGUARD_API_URL || '');
-  const productSlug = String(dbSlug || process.env.KEYGUARD_PRODUCT_SLUG || 'barcash').trim();
+  const disabled = String(process.env.KEYGUARD_DISABLED || '').trim().toLowerCase() === 'true';
+  const apiUrl = normalizeUrl(dbUrl || process.env.KEYGUARD_API_URL || DEFAULT_KEYGUARD_API_URL);
+  const productSlug = String(dbSlug || process.env.KEYGUARD_PRODUCT_SLUG || DEFAULT_KEYGUARD_PRODUCT_SLUG).trim();
   const publicKeyPem = decodeBase64PublicKeyIfNeeded(
-    dbPub || process.env.KEYGUARD_PUBLIC_KEY || process.env.KEYGUARD_PUBLIC_KEY_B64 || ''
+    dbPub || process.env.KEYGUARD_PUBLIC_KEY || process.env.KEYGUARD_PUBLIC_KEY_B64 || DEFAULT_KEYGUARD_PUBLIC_KEY_PEM
   );
 
   return {
     apiUrl,
     productSlug,
     publicKeyPem,
-    configured: Boolean(apiUrl)
+    configured: !disabled && Boolean(apiUrl)
   };
 }
 
@@ -235,6 +244,7 @@ class KeyGuardService {
         enforced: false,
         valid: true,
         configured: false,
+        hasStoredToken: false,
         productSlug: cfg.productSlug,
         hardwareId,
         machineName: os.hostname()
@@ -247,6 +257,7 @@ class KeyGuardService {
         enforced: true,
         valid: false,
         configured: true,
+        hasStoredToken: false,
         productSlug: cfg.productSlug,
         hardwareId,
         machineName: os.hostname(),
@@ -279,6 +290,7 @@ class KeyGuardService {
         enforced: true,
         valid: true,
         configured: true,
+        hasStoredToken: true,
         productSlug: cfg.productSlug,
         hardwareId,
         machineName: os.hostname(),
@@ -289,6 +301,7 @@ class KeyGuardService {
         enforced: true,
         valid: false,
         configured: true,
+        hasStoredToken: true,
         productSlug: cfg.productSlug,
         hardwareId,
         machineName: os.hostname(),
@@ -344,7 +357,7 @@ class KeyGuardService {
       const token = await getSetting(SETTING_KEYS.TOKEN);
       if (token) {
         const pub = await this.ensurePublicKey(cfg);
-        const payload = verifyEd25519Jwt(token, pub);
+        const payload = verifyEd25519Jwt(token, pub, { ignoreExpiration: true });
         licenseKey = payload.licenseKey;
       }
     }
@@ -394,6 +407,22 @@ class KeyGuardService {
 
     await setSetting(SETTING_KEYS.TOKEN, '');
     return this.verifyCurrentLicense({ triggerBackgroundHeartbeat: false });
+  }
+
+  async requestSupportLicense({ companyName, contactEmail, contactPhone, notes }) {
+    const cfg = await getKeyGuardConfig();
+    const hardwareId = getHardwareId();
+    const { data } = await this.postKeyGuard('/v1/licenses/request', {
+      productSlug: cfg.productSlug,
+      hardwareId,
+      machineName: os.hostname(),
+      os: `${os.platform()} ${os.release()}`,
+      companyName: String(companyName || '').trim(),
+      contactEmail: String(contactEmail || '').trim(),
+      contactPhone: String(contactPhone || '').trim(),
+      notes: String(notes || '').trim()
+    });
+    return data;
   }
 }
 

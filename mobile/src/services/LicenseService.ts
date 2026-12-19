@@ -5,6 +5,7 @@ export interface LicenseStatusResponse {
   enforced: boolean;
   valid: boolean;
   configured: boolean;
+  hasStoredToken?: boolean;
   productSlug: string;
   hardwareId: string;
   machineName?: string;
@@ -92,6 +93,20 @@ export const LicenseService = {
       return response.data;
     } catch (err: any) {
       throw extractMsg(err, 'Erro ao desativar licença.');
+    }
+  },
+
+  requestSupport: async (payload: {
+    companyName: string;
+    contactEmail?: string;
+    contactPhone?: string;
+    notes?: string;
+  }) => {
+    try {
+      const response = await api.post('/license/request-support', payload);
+      return response.data as { ok: boolean; emailed?: boolean; message?: string };
+    } catch (err: any) {
+      throw extractMsg(err, 'Não foi possível enviar a solicitação ao suporte.');
     }
   }
 };
