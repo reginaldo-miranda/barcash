@@ -716,7 +716,7 @@ model IdleTimeConfig {
 
 model AppSetting {
   key       String   @id
-  value     String?
+  value     String?  @db.Text
   updatedAt DateTime @default(now()) @updatedAt
 }
 

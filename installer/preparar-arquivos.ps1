@@ -1,6 +1,15 @@
 # Script PowerShell para preparar os arquivos de build do Instalador do appBarCash
 # Executado no ambiente de desenvolvimento do programador.
 
+param(
+    [string]$ApiNfeUrl = "https://nfe.seudominio.com.br",
+    [string]$ApiNfeKey = "TROQUE-PELA-API-KEY-LOCAWEB",
+    [string]$ApiNfeAutoContingency = "true",
+    [string]$KeyGuardUrl = "",
+    [string]$KeyGuardProductSlug = "barcash",
+    [string]$KeyGuardPublicKey = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 # 1. Configurar diretorios
@@ -67,7 +76,16 @@ Copy-Item -Path $MariaDbMsiCache -Destination (Join-Path -Path $PrereqDir.FullNa
 Copy-Item -Path $WinSwCache -Destination (Join-Path -Path $BuildDir -ChildPath "appbarcash-service.exe")
 
 # 4. Copiar arquivos de configuracao do servico e banco
-Copy-Item -Path (Join-Path -Path $InstallerDir -ChildPath "appbarcash-service.xml") -Destination (Join-Path -Path $BuildDir -ChildPath "appbarcash-service.xml")
+$ServiceXmlDest = Join-Path -Path $BuildDir -ChildPath "appbarcash-service.xml"
+$ServiceXmlContent = Get-Content -Path (Join-Path -Path $InstallerDir -ChildPath "appbarcash-service.xml") -Raw -Encoding UTF8
+$ServiceXmlContent = $ServiceXmlContent `
+    -replace '(<env name="API_NFE_URL" value=")[^"]*(")', "`${1}$ApiNfeUrl`$2" `
+    -replace '(<env name="API_NFE_KEY" value=")[^"]*(")', "`${1}$ApiNfeKey`$2" `
+    -replace '(<env name="API_NFE_AUTO_CONTINGENCY" value=")[^"]*(")', "`${1}$ApiNfeAutoContingency`$2" `
+    -replace '(<env name="KEYGUARD_API_URL" value=")[^"]*(")', "`${1}$KeyGuardUrl`$2" `
+    -replace '(<env name="KEYGUARD_PRODUCT_SLUG" value=")[^"]*(")', "`${1}$KeyGuardProductSlug`$2" `
+    -replace '(<env name="KEYGUARD_PUBLIC_KEY" value=")[^"]*(")', "`${1}$KeyGuardPublicKey`$2"
+$ServiceXmlContent | Out-File -FilePath $ServiceXmlDest -Encoding utf8
 Copy-Item -Path (Join-Path -Path $InstallerDir -ChildPath "configurar-banco.bat") -Destination (Join-Path -Path $BuildDir -ChildPath "configurar-banco.bat")
 Copy-Item -Path (Join-Path -Path $InstallerDir -ChildPath "detectar-porta.bat") -Destination (Join-Path -Path $BuildDir -ChildPath "detectar-porta.bat")
 
@@ -109,6 +127,16 @@ DATABASE_URL_LOCAL="mysql://root:root@127.0.0.1:3306/appbarcash"
 # DATABASE_URL="mysql://root:root@127.0.0.1:3306/appbarcash"
 JWT_SECRET="thunder"
 NODE_ENV="production"
+
+# Integracao Microsservico Fiscal (api-nfe na Locaweb)
+API_NFE_URL="$ApiNfeUrl"
+API_NFE_KEY="$ApiNfeKey"
+API_NFE_AUTO_CONTINGENCY="$ApiNfeAutoContingency"
+
+# Integracao Licenciamento (KeyGuard na Locaweb - opcional; vazio = desativado)
+KEYGUARD_API_URL="$KeyGuardUrl"
+KEYGUARD_PRODUCT_SLUG="$KeyGuardProductSlug"
+KEYGUARD_PUBLIC_KEY="$KeyGuardPublicKey"
 "@
 $EnvContent | Out-File -FilePath (Join-Path -Path $ApiDest -ChildPath ".env") -Encoding utf8
 

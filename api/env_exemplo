@@ -18,6 +18,11 @@ API_NFE_URL="https://nfe.seudominio.com.br"
 API_NFE_KEY="chave-do-ApiClient-appBarCashFb"
 API_NFE_AUTO_CONTINGENCY="true"
 
+# Integração Licenciamento (KeyGuard - opcional; se vazio, não bloqueia o sistema)
+KEYGUARD_API_URL=""
+KEYGUARD_PRODUCT_SLUG="barcash"
+KEYGUARD_PUBLIC_KEY=""
+
 
 chave api google AIzaSyASIOxutlTLjG13n_p_MJw5rh1UiWm2mgE
 AIzaSyDzcoCx6kGsFVtRcma2MOsjZDNd8EgukII

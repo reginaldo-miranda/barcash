@@ -251,6 +251,13 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
+const licenseListeners = new Set();
+
+export function registerLicenseRequiredListener(fn) {
+  if (typeof fn === 'function') licenseListeners.add(fn);
+  return () => licenseListeners.delete(fn);
+}
+
 // Interceptor de resposta para logar erros/timeout e facilitar rastreamento
 api.interceptors.response.use(
   (response) => response,
@@ -261,6 +268,11 @@ api.interceptors.response.use(
       const fullUrl = String(base).replace(/\/$/, '') + String(cfg.url || '');
       const method = (cfg.method || 'GET').toUpperCase();
       const status = error?.response?.status;
+      if (status === 402 && error?.response?.data?.code === 'LICENSE_REQUIRED') {
+        licenseListeners.forEach((fn) => {
+          try { fn(error.response.data); } catch {}
+        });
+      }
       const code = error?.code;
       const isTimeout = code === 'ECONNABORTED' || /timeout/i.test(error?.message || '');
       console.warn(`⚠️  Erro API ${method} ${fullUrl} | status=${status ?? 'N/A'} | timeout=${isTimeout ? 'sim' : 'não'}`);

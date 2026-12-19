@@ -153,7 +153,7 @@ export async function runDbBootstrap(prisma) {
   await run(`
     CREATE TABLE IF NOT EXISTS \`appsetting\` (
       \`key\`       VARCHAR(191) NOT NULL,
-      \`value\`     VARCHAR(191) DEFAULT NULL,
+      \`value\`     TEXT DEFAULT NULL,
       \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
       PRIMARY KEY (\`key\`)
     ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
@@ -688,6 +688,9 @@ export async function runDbBootstrap(prisma) {
   // ETAPA 11: Migrações de colunas (ADD COLUMN IF NOT EXISTS)
   // Colunas que foram adicionadas depois da criação inicial das tabelas
   // ============================================================
+
+  // AppSetting - suportar valores longos (JWT KeyGuard, chave pública Ed25519)
+  await run("ALTER TABLE `appsetting` MODIFY COLUMN `value` TEXT DEFAULT NULL;", 'appsetting.value text');
 
   // Nfce - campos de contingência (bancos antigos que criaram sem esses campos)
   await run("ALTER TABLE `nfce` ADD COLUMN IF NOT EXISTS `tpEmis` INT NOT NULL DEFAULT 1;", 'nfce.tpEmis');

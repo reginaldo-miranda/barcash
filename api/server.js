@@ -69,6 +69,8 @@ import printerRoutes from "./routes/printer.js";
 import variationTypeRoutes from "./routes/variationType.js";
 import nfceRoutes from "./routes/nfce.js";
 import nfeRoutes from "./routes/nfe.js";
+import licenseRoutes from "./routes/license.js";
+import keyGuardService from "./services/KeyGuardService.js";
 import systemRoutes from "./routes/system.js";
 import idleTimeConfigRoutes from "./routes/idleTimeConfig.js";
 import roleRoutes from "./routes/roles.js";
@@ -330,28 +332,46 @@ const authenticate = (req, res, next) => {
   }
 };
 
+// Middleware condicional de licença KeyGuard (no-op se KEYGUARD_API_URL não estiver configurada)
+const requireLicense = async (req, res, next) => {
+  if (req.method === "OPTIONS") return next();
+  try {
+    const check = await keyGuardService.verifyCurrentLicense({ triggerBackgroundHeartbeat: true });
+    if (!check.enforced || check.valid) return next();
+    return res.status(402).json({
+      ok: false,
+      code: "LICENSE_REQUIRED",
+      message: check.error || "Licença do sistema inválida ou não ativada.",
+      hardwareId: check.hardwareId
+    });
+  } catch {
+    return next();
+  }
+};
+
 // Rotas
 app.use("/api/public", publicRoutes); // rotas públicas de autoatendimento/cardápio
 app.use("/api/auth", authRoutes); // rotas públicas
-app.use("/api/customer", authenticate, customerRoutes);
+app.use("/api/license", licenseRoutes); // ativação/status KeyGuard (sempre acessível)
+app.use("/api/customer", authenticate, requireLicense, customerRoutes);
 app.use("/api/company", authenticate, companyRoutes); // Nova rota de empresa
-app.use("/api/product", authenticate, productRoutes);
+app.use("/api/product", authenticate, requireLicense, productRoutes);
 app.use("/api/variation-type", authenticate, variationTypeRoutes);
 app.use("/api/product-group", authenticate, productGroupRoutes);
 app.use("/api/employee", employeeRoutes); // REMOVIDO AUTHENTICATE TEMPORARIAMENTE PARA DEBUG DE LISTAGEM
-app.use("/api/sale", authenticate, saleRoutes);
-app.use("/api/mesa", authenticate, mesaRoutes);
+app.use("/api/sale", authenticate, requireLicense, saleRoutes);
+app.use("/api/mesa", authenticate, requireLicense, mesaRoutes);
 app.use("/api/user", authenticate, userRoutes);
 app.use("/api/tipo", authenticate, tipoRoutes);
 app.use("/api/unidade-medida", authenticate, unidadeMedidaRoutes);
 app.use("/api/categoria", authenticate, categoriaRoutes);
-app.use("/api/caixa", authenticate, caixaRoutes);
+app.use("/api/caixa", authenticate, requireLicense, caixaRoutes);
 app.use("/api/setor-impressao", authenticate, setorImpressaoRoutes);
 app.use("/api/setor-impressao-queue", authenticate, setorImpressaoQueueRoutes);
 app.use("/api/setores", authenticate, setoresRoutes);
 app.use("/api/printer", authenticate, printerRoutes);
-app.use("/api/nfce", nfceRoutes);
-app.use("/api/nfe", nfeRoutes);
+app.use("/api/nfce", requireLicense, nfceRoutes);
+app.use("/api/nfe", requireLicense, nfeRoutes);
 app.use("/api/system", systemRoutes); // Public for setup
 app.use("/api/idle-time-config", authenticate, idleTimeConfigRoutes);
 app.use("/api/roles", authenticate, roleRoutes); 

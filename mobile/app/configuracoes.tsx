@@ -25,6 +25,7 @@ import { scanWifiNetworks, connectToWifi, isWifiConnectionRealPossible } from '.
 import { SafeIcon } from '../components/SafeIcon';
 import * as DocumentPicker from 'expo-document-picker';
 import NfceService, { NfceConfig } from '../src/services/NfceService';
+import LicenseService, { LicenseStatusResponse } from '../src/services/LicenseService';
 import { getInfinitePayEnabled, setInfinitePayEnabled, getInfinitePayHandle, setInfinitePayHandle } from '../src/services/infinitePayService';
 
 
@@ -97,6 +98,14 @@ export default function ConfiguracoesScreen() {
   const [testingApiNfe, setTestingApiNfe] = useState(false);
   const [apiNfeStatus, setApiNfeStatus] = useState<null | { ok: boolean; message: string }>(null);
 
+  // Licença KeyGuard
+  const [kgUrl, setKgUrl] = useState('');
+  const [kgSlug, setKgSlug] = useState('barcash');
+  const [kgLicenseKey, setKgLicenseKey] = useState('');
+  const [kgTrialEmail, setKgTrialEmail] = useState('');
+  const [kgStatus, setKgStatus] = useState<LicenseStatusResponse | null>(null);
+  const [kgLoading, setKgLoading] = useState(false);
+
 
   useEffect(() => {
     (async () => {
@@ -146,6 +155,14 @@ export default function ConfiguracoesScreen() {
                  setApiNfeUrl(nfeCfg.url || '');
                  setApiNfeKey(nfeCfg.apiKey || '');
                  setApiNfeAutoContingency(nfeCfg.autoContingency !== false);
+             }
+
+             const licRes = await LicenseService.getStatus();
+             if (licRes) {
+                 setKgStatus(licRes);
+                 setKgUrl(licRes.config?.apiUrl || '');
+                 setKgSlug(licRes.config?.productSlug || 'barcash');
+                 if (licRes.license?.licenseKey) setKgLicenseKey(licRes.license.licenseKey);
              }
          } catch (e) {
              console.log("Ainda não conectou ou erro ao buscar config fiscal");
@@ -606,6 +623,80 @@ const getEnvApiUrl = (): string | undefined => {
     }
   };
 
+  const handleSaveKeyGuardConfig = async () => {
+    setKgLoading(true);
+    try {
+      const res = await LicenseService.saveConfig({
+        apiUrl: kgUrl.trim(),
+        productSlug: kgSlug.trim() || 'barcash'
+      });
+      if (res?.status) setKgStatus(res.status);
+      Alert.alert('KeyGuard', res?.message || 'Configuração do KeyGuard salva.');
+    } catch (e: any) {
+      Alert.alert('KeyGuard', typeof e === 'string' ? e : 'Erro ao salvar KeyGuard.');
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleActivateLicense = async () => {
+    if (!kgLicenseKey.trim()) {
+      Alert.alert('KeyGuard', 'Informe a chave de licença.');
+      return;
+    }
+    setKgLoading(true);
+    try {
+      const res = await LicenseService.activate(kgLicenseKey.trim());
+      setKgStatus(res);
+      Alert.alert('KeyGuard', res?.valid ? 'Licença ativada com sucesso!' : (res?.error || 'Licença inválida.'));
+    } catch (e: any) {
+      Alert.alert('KeyGuard', typeof e === 'string' ? e : 'Erro ao ativar licença.');
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleStartTrial = async () => {
+    setKgLoading(true);
+    try {
+      const res = await LicenseService.startTrial(kgTrialEmail.trim() || undefined);
+      setKgStatus(res);
+      if (res?.license?.licenseKey) setKgLicenseKey(res.license.licenseKey);
+      Alert.alert('KeyGuard', 'Período de avaliação (Trial) ativado!');
+    } catch (e: any) {
+      Alert.alert('KeyGuard', typeof e === 'string' ? e : 'Erro ao iniciar trial.');
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleValidateLicense = async () => {
+    setKgLoading(true);
+    try {
+      const res = await LicenseService.validateOnline();
+      setKgStatus(res);
+      Alert.alert('KeyGuard', res?.valid ? 'Licença validada com sucesso!' : (res?.error || 'Licença inválida.'));
+    } catch (e: any) {
+      Alert.alert('KeyGuard', typeof e === 'string' ? e : 'Erro ao validar licença.');
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleDeactivateLicense = async () => {
+    setKgLoading(true);
+    try {
+      const res = await LicenseService.deactivate();
+      setKgStatus(res);
+      setKgLicenseKey('');
+      Alert.alert('KeyGuard', 'Licença desativada neste computador.');
+    } catch (e: any) {
+      Alert.alert('KeyGuard', typeof e === 'string' ? e : 'Erro ao desativar licença.');
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
   const handleSaveFiscal = async () => {
     if (!csc || !cscId) {
       Alert.alert('Fiscal', 'Preencha CSC e ID CSC.');
@@ -934,6 +1025,155 @@ const getEnvApiUrl = (): string | undefined => {
             </>
           )}
         </TouchableOpacity>
+      </View>
+
+      {/* Seção Licença do Sistema (KeyGuard) */}
+      <View style={styles.section}>
+        <View style={styles.sectionHeader}>
+          <Ionicons name="key" size={20} color="#7B1FA2" />
+          <Text style={styles.sectionTitle}>Licença do Sistema (KeyGuard)</Text>
+          {kgStatus && (
+            <View style={[styles.statusBadge, kgStatus.valid ? { backgroundColor: '#E8F5E9', borderColor: '#C8E6C9' } : { backgroundColor: '#FFEBEE', borderColor: '#FFCDD2' }]}>
+              <Text style={{ fontSize: 10, fontWeight: 'bold', color: kgStatus.valid ? '#2E7D32' : '#C62828' }}>
+                {!kgStatus.enforced ? 'OPCIONAL' : (kgStatus.valid ? 'ATIVA' : 'PENDENTE')}
+              </Text>
+            </View>
+          )}
+        </View>
+
+        {kgStatus?.hardwareId ? (
+          <Text style={{ fontSize: 11, color: '#666', marginBottom: 10 }}>
+            Hardware ID: {kgStatus.hardwareId.slice(0, 16)}... ({kgStatus.machineName || 'Local'})
+          </Text>
+        ) : null}
+
+        {kgStatus?.license && (
+          <View style={[styles.certInfoCard, styles.certInfoValido, { marginBottom: 12 }]}>
+            <Text style={styles.certInfoText}>
+              <Text style={{ fontWeight: 'bold' }}>Plano: </Text>{kgStatus.license.plan} ({kgStatus.license.status})
+            </Text>
+            <Text style={styles.certInfoText}>
+              <Text style={{ fontWeight: 'bold' }}>Carência Offline até: </Text>
+              {new Date(kgStatus.license.offlineUntil).toLocaleDateString('pt-BR')}
+            </Text>
+          </View>
+        )}
+
+        {kgStatus?.enforced && !kgStatus.valid && (
+          <View style={[styles.certInfoCard, styles.certInfoVencido, { marginBottom: 12 }]}>
+            <Text style={{ color: '#d32f2f', fontSize: 13 }}>
+              ⚠️ {kgStatus.error || 'Nenhuma licença ativada.'}
+            </Text>
+          </View>
+        )}
+
+        <View style={styles.formGroup}>
+          <Text style={styles.label}>URL do KeyGuard (vazio = desativado)</Text>
+          <TextInput
+            placeholder="Ex: https://licenca-api.seudominio.com.br"
+            style={styles.input}
+            value={kgUrl}
+            onChangeText={setKgUrl}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        </View>
+
+        <View style={styles.formGroup}>
+          <Text style={styles.label}>Slug do Produto</Text>
+          <TextInput
+            placeholder="barcash"
+            style={styles.input}
+            value={kgSlug}
+            onChangeText={setKgSlug}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        </View>
+
+        <TouchableOpacity
+          style={[styles.button, styles.secondaryButton, { marginBottom: 12 }]}
+          onPress={handleSaveKeyGuardConfig}
+          disabled={kgLoading}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="save-outline" size={18} color="#7B1FA2" />
+          <Text style={[styles.buttonText, { color: '#7B1FA2' }]}> Salvar Servidor KeyGuard</Text>
+        </TouchableOpacity>
+
+        <View style={styles.formGroup}>
+          <Text style={styles.label}>Chave de Licença</Text>
+          <TextInput
+            placeholder="Ex: BAR-XXXX-XXXX-XXXX"
+            style={styles.input}
+            value={kgLicenseKey}
+            onChangeText={setKgLicenseKey}
+            autoCapitalize="characters"
+            autoCorrect={false}
+          />
+        </View>
+
+        <View style={{ flexDirection: 'row', gap: 10, marginBottom: 10 }}>
+          <TouchableOpacity
+            style={[styles.button, styles.primaryButton, { flex: 1, backgroundColor: '#7B1FA2' }]}
+            onPress={handleActivateLicense}
+            disabled={kgLoading}
+            activeOpacity={0.8}
+          >
+            {kgLoading ? <ActivityIndicator color="#fff" /> : (
+              <>
+                <Ionicons name="checkmark-circle" size={18} color="#fff" />
+                <Text style={styles.primaryButtonText}> Ativar</Text>
+              </>
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.button, styles.secondaryButton, { flex: 1 }]}
+            onPress={handleValidateLicense}
+            disabled={kgLoading}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="refresh" size={18} color="#7B1FA2" />
+            <Text style={[styles.buttonText, { color: '#7B1FA2' }]}> Revalidar</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.formGroup}>
+          <Text style={styles.label}>E-mail para Trial (opcional)</Text>
+          <TextInput
+            placeholder="cliente@empresa.com.br"
+            style={styles.input}
+            value={kgTrialEmail}
+            onChangeText={setKgTrialEmail}
+            autoCapitalize="none"
+            keyboardType="email-address"
+          />
+        </View>
+
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <TouchableOpacity
+            style={[styles.button, styles.secondaryButton, { flex: 1 }]}
+            onPress={handleStartTrial}
+            disabled={kgLoading}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="time-outline" size={18} color="#333" />
+            <Text style={styles.buttonText}> Iniciar Trial</Text>
+          </TouchableOpacity>
+
+          {kgStatus?.license && (
+            <TouchableOpacity
+              style={[styles.button, styles.secondaryButton, { flex: 1, borderColor: '#ef9a9a' }]}
+              onPress={handleDeactivateLicense}
+              disabled={kgLoading}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="close-circle-outline" size={18} color="#d32f2f" />
+              <Text style={[styles.buttonText, { color: '#d32f2f' }]}> Desativar PC</Text>
+            </TouchableOpacity>
+          )}
+        </View>
       </View>
 
       {/* Seção Integração API-NFe (Servidor Fiscal Central) */}

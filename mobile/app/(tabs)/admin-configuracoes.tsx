@@ -23,6 +23,8 @@ import ScreenIdentifier from '../../src/components/ScreenIdentifier';
 import { useNavigation } from '@react-navigation/native';
 import { router } from 'expo-router';
 import { getInfinitePayEnabled, setInfinitePayEnabled, getInfinitePayHandle, setInfinitePayHandle } from '../../src/services/infinitePayService';
+import NfceService from '../../src/services/NfceService';
+import LicenseService, { LicenseStatusResponse } from '../../src/services/LicenseService';
 
 interface Employee {
   _id: string;
@@ -118,6 +120,26 @@ export default function AdminConfiguracoesScreen() {
     defaultCbsAliquota: '0.00',
     defaultIsAliquota: '0.00',
   });
+
+  // States de API-NFe (Servidor Fiscal Central)
+  const [apiNfeModalVisible, setApiNfeModalVisible] = useState(false);
+  const [apiNfeUrl, setApiNfeUrl] = useState('');
+  const [apiNfeKey, setApiNfeKey] = useState('');
+  const [apiNfeAutoContingency, setApiNfeAutoContingency] = useState(true);
+  const [loadingApiNfe, setLoadingApiNfe] = useState(false);
+  const [savingApiNfe, setSavingApiNfe] = useState(false);
+  const [testingApiNfe, setTestingApiNfe] = useState(false);
+  const [apiNfeTestMsg, setApiNfeTestMsg] = useState<null | { ok: boolean; text: string }>(null);
+
+  // States de Licença KeyGuard
+  const [kgModalVisible, setKgModalVisible] = useState(false);
+  const [kgUrl, setKgUrl] = useState('');
+  const [kgSlug, setKgSlug] = useState('barcash');
+  const [kgKey, setKgKey] = useState('');
+  const [kgTrialEmail, setKgTrialEmail] = useState('');
+  const [kgStatus, setKgStatus] = useState<LicenseStatusResponse | null>(null);
+  const [kgLoading, setKgLoading] = useState(false);
+  const [kgFeedback, setKgFeedback] = useState<null | { ok: boolean; text: string }>(null);
 
   // States para Limpeza de Movimentações / Reset da Base
   const [modalResetVisible, setModalResetVisible] = useState(false);
@@ -429,6 +451,192 @@ export default function AdminConfiguracoesScreen() {
   };
 
   // ── Funções da Reforma Tributária (IBS / CBS) ─────────────────────────────
+
+  const carregarApiNfeConfig = async () => {
+    setLoadingApiNfe(true);
+    setApiNfeTestMsg(null);
+    try {
+      const cfg = await NfceService.getApiNfeConfig();
+      if (cfg) {
+        setApiNfeUrl(cfg.url || '');
+        setApiNfeKey(cfg.apiKey || '');
+        setApiNfeAutoContingency(cfg.autoContingency !== false);
+      }
+    } finally {
+      setLoadingApiNfe(false);
+    }
+  };
+
+  const handleTestarApiNfe = async () => {
+    setTestingApiNfe(true);
+    setApiNfeTestMsg(null);
+    try {
+      const res = await NfceService.testApiNfeConnection({
+        url: apiNfeUrl.trim(),
+        apiKey: apiNfeKey.trim(),
+      });
+      setApiNfeTestMsg({ ok: true, text: res?.message || 'Conexão OK com a api-nfe!' });
+    } catch (e: any) {
+      setApiNfeTestMsg({ ok: false, text: typeof e === 'string' ? e : 'Falha ao conectar na api-nfe.' });
+    } finally {
+      setTestingApiNfe(false);
+    }
+  };
+
+  const handleSalvarApiNfe = async () => {
+    if (!apiNfeUrl.trim()) {
+      Alert.alert('API-NFe', 'Informe a URL do servidor api-nfe.');
+      return;
+    }
+    setSavingApiNfe(true);
+    setApiNfeTestMsg(null);
+    try {
+      const res = await NfceService.saveApiNfeConfig({
+        url: apiNfeUrl.trim(),
+        apiKey: apiNfeKey.trim(),
+        autoContingency: apiNfeAutoContingency,
+      });
+      setApiNfeTestMsg({ ok: true, text: res?.message || 'Configuração salva com sucesso.' });
+      Alert.alert('API-NFe', res?.message || 'Configuração salva com sucesso.');
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao salvar configuração da API-NFe.';
+      setApiNfeTestMsg({ ok: false, text: msg });
+      Alert.alert('API-NFe', msg);
+    } finally {
+      setSavingApiNfe(false);
+    }
+  };
+
+  const carregarKeyGuardStatus = async () => {
+    setKgLoading(true);
+    setKgFeedback(null);
+    try {
+      const st = await LicenseService.getStatus();
+      if (st) {
+        setKgStatus(st);
+        setKgUrl(st.config?.apiUrl || '');
+        setKgSlug(st.config?.productSlug || 'barcash');
+        if (st.license?.licenseKey) setKgKey(st.license.licenseKey);
+      }
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const syncKeyGuardUrlIfNeeded = async () => {
+    if (kgUrl.trim()) {
+      await LicenseService.saveConfig({
+        apiUrl: kgUrl.trim(),
+        productSlug: kgSlug.trim() || 'barcash',
+      });
+    }
+  };
+
+  const handleSalvarKeyGuard = async () => {
+    setKgLoading(true);
+    setKgFeedback(null);
+    try {
+      const res = await LicenseService.saveConfig({
+        apiUrl: kgUrl.trim(),
+        productSlug: kgSlug.trim() || 'barcash',
+      });
+      if (res?.status) setKgStatus(res.status);
+      const msg = res?.message || 'Configuração salva.';
+      setKgFeedback({ ok: true, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao salvar KeyGuard.';
+      setKgFeedback({ ok: false, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleAtivarKeyGuard = async () => {
+    if (!kgKey.trim()) {
+      const msg = 'Informe a chave de licença.';
+      setKgFeedback({ ok: false, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+      return;
+    }
+    setKgLoading(true);
+    setKgFeedback(null);
+    try {
+      await syncKeyGuardUrlIfNeeded();
+      const st = await LicenseService.activate(kgKey.trim());
+      setKgStatus(st);
+      const ok = Boolean(st?.valid);
+      const msg = ok ? 'Licença ativada com sucesso!' : (st?.error || 'Licença inválida.');
+      setKgFeedback({ ok, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao ativar licença.';
+      setKgFeedback({ ok: false, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleTrialKeyGuard = async () => {
+    setKgLoading(true);
+    setKgFeedback(null);
+    try {
+      await syncKeyGuardUrlIfNeeded();
+      const st = await LicenseService.startTrial(kgTrialEmail.trim() || undefined);
+      setKgStatus(st);
+      if (st?.license?.licenseKey) setKgKey(st.license.licenseKey);
+      const msg = st?.valid ? 'Período de avaliação (Trial) ativado!' : (st?.error || 'Erro ao iniciar trial.');
+      setKgFeedback({ ok: Boolean(st?.valid), text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao iniciar trial.';
+      setKgFeedback({ ok: false, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleValidarKeyGuard = async () => {
+    setKgLoading(true);
+    setKgFeedback(null);
+    try {
+      await syncKeyGuardUrlIfNeeded();
+      const st = await LicenseService.validateOnline();
+      setKgStatus(st);
+      const ok = Boolean(st?.valid);
+      const msg = ok ? 'Licença validada com sucesso!' : (st?.error || 'Licença inválida.');
+      setKgFeedback({ ok, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao validar licença.';
+      setKgFeedback({ ok: false, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } finally {
+      setKgLoading(false);
+    }
+  };
+
+  const handleDesativarKeyGuard = async () => {
+    setKgLoading(true);
+    setKgFeedback(null);
+    try {
+      const st = await LicenseService.deactivate();
+      setKgStatus(st);
+      setKgKey('');
+      const msg = 'Licença desativada neste computador.';
+      setKgFeedback({ ok: true, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } catch (e: any) {
+      const msg = typeof e === 'string' ? e : 'Erro ao desativar.';
+      setKgFeedback({ ok: false, text: msg });
+      if (Platform.OS !== 'web') Alert.alert('KeyGuard', msg);
+    } finally {
+      setKgLoading(false);
+    }
+  };
 
   const carregarReformaConfig = async () => {
     try {
@@ -1081,6 +1289,44 @@ export default function AdminConfiguracoesScreen() {
           </View>
         </View>
 
+        {/* ─── Seção: Servidor Fiscal (API-NFe) e Licença (KeyGuard) ─── */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Servidor Fiscal & Licenciamento</Text>
+          <View style={styles.settingsCard}>
+            <TouchableOpacity
+              style={[styles.settingItem, { borderLeftWidth: 4, borderLeftColor: '#0288D1' }]}
+              onPress={() => setApiNfeModalVisible(true)}
+            >
+              <View style={styles.settingContent}>
+                <SafeIcon name="cloud-done" size={24} color="#0288D1" fallbackText="☁️" />
+                <View style={styles.settingInfo}>
+                  <Text style={styles.settingTitle}>Servidor Fiscal (API-NFe)</Text>
+                  <Text style={styles.settingDescription}>
+                    Configurar URL da api-nfe (local ou Locaweb), X-API-Key e contingência automática
+                  </Text>
+                </View>
+              </View>
+              <SafeIcon name="chevron-forward" size={20} color="#ccc" fallbackText="›" />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.settingItem, { borderLeftWidth: 4, borderLeftColor: '#7B1FA2', borderTopWidth: 1, borderTopColor: '#f0f0f0' }]}
+              onPress={() => setKgModalVisible(true)}
+            >
+              <View style={styles.settingContent}>
+                <SafeIcon name="key" size={24} color="#7B1FA2" fallbackText="🔑" />
+                <View style={styles.settingInfo}>
+                  <Text style={styles.settingTitle}>Licença do Sistema (KeyGuard)</Text>
+                  <Text style={styles.settingDescription}>
+                    Conectar ao servidor KeyGuard, ativar chave de licença, iniciar Trial ou validar máquina
+                  </Text>
+                </View>
+              </View>
+              <SafeIcon name="chevron-forward" size={20} color="#ccc" fallbackText="›" />
+            </TouchableOpacity>
+          </View>
+        </View>
+
         {/* ─── Seção: Zona de Manutenção / Reset da Base ─── */}
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: '#DC2626' }]}>Zona de Manutenção / Reset da Base</Text>
@@ -1239,6 +1485,222 @@ export default function AdminConfiguracoesScreen() {
                 </View>
               </>
             )}
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* Modal: Servidor Fiscal (API-NFe) */}
+      <Modal
+        visible={apiNfeModalVisible}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onShow={carregarApiNfeConfig}
+      >
+        <View style={styles.modalContainer}>
+          <View style={styles.modalHeader}>
+            <TouchableOpacity onPress={() => setApiNfeModalVisible(false)}>
+              <Text style={styles.cancelButton}>Fechar</Text>
+            </TouchableOpacity>
+            <Text style={styles.modalTitle}>Servidor Fiscal (API-NFe)</Text>
+            <TouchableOpacity onPress={handleSalvarApiNfe} disabled={savingApiNfe}>
+              <Text style={[styles.saveButton, savingApiNfe && { opacity: 0.5 }]}>
+                {savingApiNfe ? 'Salvando...' : 'Salvar'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView style={styles.modalContent} contentContainerStyle={{ paddingBottom: 40 }}>
+            {loadingApiNfe ? (
+              <ActivityIndicator size="large" color="#0288D1" style={{ marginTop: 40 }} />
+            ) : (
+              <>
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>URL da API-NFe</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="http://127.0.0.1:3333 ou https://nfe.seudominio.com.br"
+                    value={apiNfeUrl}
+                    onChangeText={setApiNfeUrl}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>X-API-Key (Chave ApiClient)</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Chave do ApiClient (appBarCashFb)"
+                    value={apiNfeKey}
+                    onChangeText={setApiNfeKey}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginVertical: 12 }}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={styles.inputLabel}>Contingência Automática (NFC-e)</Text>
+                    <Text style={{ fontSize: 12, color: '#666' }}>
+                      Emite em contingência offline (tpEmis=9) se a SEFAZ ficar fora do ar.
+                    </Text>
+                  </View>
+                  <Switch
+                    value={apiNfeAutoContingency}
+                    onValueChange={setApiNfeAutoContingency}
+                  />
+                </View>
+
+                {apiNfeTestMsg && (
+                  <View style={{ padding: 12, borderRadius: 8, marginBottom: 12, backgroundColor: apiNfeTestMsg.ok ? '#E8F5E9' : '#FFEBEE' }}>
+                    <Text style={{ color: apiNfeTestMsg.ok ? '#2E7D32' : '#C62828', fontSize: 13 }}>
+                      {apiNfeTestMsg.ok ? '✅ ' : '⚠️ '}{apiNfeTestMsg.text}
+                    </Text>
+                  </View>
+                )}
+
+                <TouchableOpacity
+                  style={{ backgroundColor: '#0288D1', padding: 14, borderRadius: 8, alignItems: 'center', marginBottom: 10 }}
+                  onPress={handleTestarApiNfe}
+                  disabled={testingApiNfe}
+                >
+                  <Text style={{ color: '#fff', fontWeight: 'bold' }}>
+                    {testingApiNfe ? 'Testando...' : 'Testar Conexão com API-NFe'}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* Modal: Licença do Sistema (KeyGuard) */}
+      <Modal
+        visible={kgModalVisible}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onShow={carregarKeyGuardStatus}
+      >
+        <View style={styles.modalContainer}>
+          <View style={styles.modalHeader}>
+            <TouchableOpacity onPress={() => setKgModalVisible(false)}>
+              <Text style={styles.cancelButton}>Fechar</Text>
+            </TouchableOpacity>
+            <Text style={styles.modalTitle}>Licença (KeyGuard)</Text>
+            <TouchableOpacity onPress={handleSalvarKeyGuard} disabled={kgLoading}>
+              <Text style={[styles.saveButton, kgLoading && { opacity: 0.5 }]}>Salvar URL</Text>
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView style={styles.modalContent} contentContainerStyle={{ paddingBottom: 40 }}>
+            {kgStatus && (
+              <View style={{ padding: 12, borderRadius: 8, marginBottom: 14, backgroundColor: kgStatus.valid ? '#E8F5E9' : '#FFEBEE' }}>
+                <Text style={{ fontWeight: 'bold', color: kgStatus.valid ? '#2E7D32' : '#C62828' }}>
+                  {!kgStatus.enforced ? 'Modo Opcional (KeyGuard sem URL)' : (kgStatus.valid ? '✅ Licença ATIVA' : `⚠️ ${kgStatus.error || 'Pendente'}`)}
+                </Text>
+                <Text style={{ fontSize: 11, color: '#555', marginTop: 4 }}>
+                  Hardware ID: {kgStatus.hardwareId?.slice(0, 18)}... ({kgStatus.machineName})
+                </Text>
+                {kgStatus.license && (
+                  <Text style={{ fontSize: 12, color: '#2E7D32', marginTop: 4 }}>
+                    Plano: {kgStatus.license.plan} | Offline até: {new Date(kgStatus.license.offlineUntil).toLocaleDateString('pt-BR')}
+                  </Text>
+                )}
+              </View>
+            )}
+
+            {kgFeedback && (
+              <View style={{ padding: 12, borderRadius: 8, marginBottom: 12, backgroundColor: kgFeedback.ok ? '#E8F5E9' : '#FFEBEE' }}>
+                <Text style={{ color: kgFeedback.ok ? '#2E7D32' : '#C62828', fontSize: 13, fontWeight: '600' }}>
+                  {kgFeedback.ok ? '✅ ' : '⚠️ '}{kgFeedback.text}
+                </Text>
+              </View>
+            )}
+
+            <View style={styles.inputGroup}>
+              <Text style={styles.inputLabel}>URL do KeyGuard (vazio = desativado)</Text>
+              <TextInput
+                style={styles.textInput}
+                placeholder="http://127.0.0.1:4100 ou https://licenca-api.seudominio.com.br"
+                value={kgUrl}
+                onChangeText={setKgUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+            </View>
+
+            <View style={styles.inputGroup}>
+              <Text style={styles.inputLabel}>Slug do Produto</Text>
+              <TextInput
+                style={styles.textInput}
+                placeholder="barcash"
+                value={kgSlug}
+                onChangeText={setKgSlug}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+            </View>
+
+            <View style={styles.inputGroup}>
+              <Text style={styles.inputLabel}>Chave de Licença</Text>
+              <TextInput
+                style={styles.textInput}
+                placeholder="Ex: BAR-TEST-2026-0001"
+                value={kgKey}
+                onChangeText={setKgKey}
+                autoCapitalize="characters"
+                autoCorrect={false}
+              />
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
+              <TouchableOpacity
+                style={{ flex: 1, backgroundColor: '#7B1FA2', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                onPress={handleAtivarKeyGuard}
+                disabled={kgLoading}
+              >
+                <Text style={{ color: '#fff', fontWeight: 'bold' }}>Ativar Chave</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={{ flex: 1, backgroundColor: '#EDE7F6', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                onPress={handleValidarKeyGuard}
+                disabled={kgLoading}
+              >
+                <Text style={{ color: '#7B1FA2', fontWeight: 'bold' }}>Revalidar</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.inputGroup}>
+              <Text style={styles.inputLabel}>E-mail para Trial (opcional)</Text>
+              <TextInput
+                style={styles.textInput}
+                placeholder="cliente@empresa.com.br"
+                value={kgTrialEmail}
+                onChangeText={setKgTrialEmail}
+                autoCapitalize="none"
+                keyboardType="email-address"
+              />
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                style={{ flex: 1, backgroundColor: '#E5E7EB', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                onPress={handleTrialKeyGuard}
+                disabled={kgLoading}
+              >
+                <Text style={{ color: '#111827', fontWeight: 'bold' }}>Iniciar Trial</Text>
+              </TouchableOpacity>
+              {kgStatus?.license && (
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#FEE2E2', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={handleDesativarKeyGuard}
+                  disabled={kgLoading}
+                >
+                  <Text style={{ color: '#DC2626', fontWeight: 'bold' }}>Desativar PC</Text>
+                </TouchableOpacity>
+              )}
+            </View>
           </ScrollView>
         </View>
       </Modal>

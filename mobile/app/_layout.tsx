@@ -6,6 +6,7 @@ import { ProductProvider } from "../src/contexts/ProductContext";
 
 import { SafeAreaView } from "react-native-safe-area-context";
 import VoiceAssistantButton from "../src/components/VoiceAssistantButton";
+import LicenseGateModal from "../src/components/LicenseGateModal";
 
 // Versão ultra-simplificada para garantir que o app carregue
 export default function RootLayout() {
@@ -66,6 +67,7 @@ export default function RootLayout() {
             <Stack.Screen name="TestScreen" options={{ title: 'Testes e Diagnóstico' }} />
           </Stack>
           <VoiceAssistantButton />
+          <LicenseGateModal />
         </SafeAreaView>
       </ProductProvider>
     </AuthProvider>

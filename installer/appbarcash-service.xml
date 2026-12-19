@@ -22,4 +22,10 @@
   <env name="DATABASE_URL" value="mysql://root:root@127.0.0.1:3306/appbarcash"/>
   <env name="JWT_SECRET" value="thunder"/>
   <env name="NODE_ENV" value="production"/>
+  <env name="API_NFE_URL" value="https://nfe.seudominio.com.br"/>
+  <env name="API_NFE_KEY" value="TROQUE-PELA-API-KEY-LOCAWEB"/>
+  <env name="API_NFE_AUTO_CONTINGENCY" value="true"/>
+  <env name="KEYGUARD_API_URL" value=""/>
+  <env name="KEYGUARD_PRODUCT_SLUG" value="barcash"/>
+  <env name="KEYGUARD_PUBLIC_KEY" value=""/>
 </service>
